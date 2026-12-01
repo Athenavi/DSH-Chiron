@@ -55,6 +55,7 @@ function publicView(connection) {
     url: connection.url,
     hasSecret: Boolean(connection.secret) || connection.platform === 'qq',
     appId: connection.appId ?? null,
+    sessionId: connection.sessionId ?? null,
     sandbox: Boolean(connection.sandbox),
     inboundToken: connection.inboundToken,
     autoReply: Boolean(connection.autoReply),
@@ -189,6 +190,100 @@ async function deleteConnection(ctx, body) {
   return json({ ok: true })
 }
 
+/* ------------------------------------------------------------- agent bridge */
+
+/** Last assistant text per session, refreshed from the assistant/message event. */
+const lastAssistant = new Map()
+/** One in-flight delivery per connection, so a chat cannot interleave two turns. */
+const deliveryChain = new Map()
+
+function textOfContent(content) {
+  if (!content) return ''
+  const blocks = Array.isArray(content) ? content : [content]
+  return blocks
+    .map((block) => {
+      if (typeof block === 'string') return block
+      if (!block || typeof block !== 'object') return ''
+      if (typeof block.text === 'string') return block.text
+      if (block.kind === 'text' && typeof block.text === 'string') return block.text
+      if (Array.isArray(block.content)) return textOfContent(block.content)
+      return ''
+    })
+    .join('')
+}
+
+function captureAssistantMessage(...args) {
+  try {
+    for (const arg of args) {
+      if (!arg || typeof arg !== 'object') continue
+      const sessionId = arg.sessionId ?? arg.session?.id ?? arg.session?.header?.id ?? arg.id
+      const text = textOfContent(arg.content ?? arg.message?.content ?? arg.parts)
+      if (sessionId && text) lastAssistant.set(String(sessionId), text)
+    }
+  } catch {
+    /* capture must never break the event bus */
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+    if (typeof timer?.unref === 'function') timer.unref()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** Sends a reply back through whichever transport owns the connection. */
+async function replyToConnection(connection, inbound, text) {
+  if (connection.platform === 'qq') {
+    const entry = qqRuntime.get(connection.id)
+    const target = inbound ?? entry?.lastInbound
+    if (!entry || !target) return { delivered: 0, error: 'qq 需要先收到一条消息' }
+    return entry.client.reply(target, text)
+  }
+  const result = await deliver(connection, text)
+  return { delivered: result.ok ? 1 : 0, result }
+}
+
+/**
+ * Two-way conversation: queue the inbound text into the bound session, wait for
+ * the agent to go idle, then send the last assistant message back to the chat.
+ */
+async function deliverToAgent(ctx, connection, inbound) {
+  const sessionId = connection.sessionId
+  if (!sessionId) return { ok: false, reason: 'connection has no bound session' }
+  const agents = ctx.get('agents')
+  const agent = agents?.get?.(sessionId)
+  if (!agent) return { ok: false, reason: `session ${sessionId} is not running` }
+  if (!inbound?.text?.trim()) return { ok: false, reason: 'empty inbound text' }
+
+  lastAssistant.delete(sessionId)
+  await agent.followup({
+    content: [{ type: 'text', text: inbound.text }],
+    source: { kind: 'user' },
+  })
+  await withTimeout(agent.whenIdle(), 180_000, 'agent reply')
+  const reply = lastAssistant.get(sessionId) ?? ''
+  if (!reply.trim()) return { ok: false, reason: 'agent produced no text' }
+  const delivery = await replyToConnection(connection, inbound, reply)
+  return { ok: true, reply, delivery }
+}
+
+/** Serialises deliveries per connection; the queue never drops a message. */
+function enqueueDelivery(connection, task) {
+  const previous = deliveryChain.get(connection.id) ?? Promise.resolve()
+  const next = previous
+    .catch(() => {})
+    .then(task)
+    .catch((error) => ({ ok: false, reason: String(error?.message ?? error) }))
+    .finally(() => {
+      if (deliveryChain.get(connection.id) === next) deliveryChain.delete(connection.id)
+    })
+  deliveryChain.set(connection.id, next)
+  return next
+}
+
 /* ---------------------------------------------------------------- qq runtime */
 
 /** connectionId → { client, lastInbound } */
@@ -218,6 +313,10 @@ async function handleQqInbound(ctx, connection, inbound) {
     at: new Date().toISOString(),
   })
   await writeInbox(messages)
+  if (connection.sessionId) {
+    void enqueueDelivery(connection, () => deliverToAgent(ctx, connection, inbound))
+    return
+  }
   if (connection.autoReply && entry) {
     try {
       await entry.client.reply(inbound, `已收到：${String(inbound.text ?? '').slice(0, 80)}`)
@@ -268,7 +367,7 @@ function tokenMatches(expected, given) {
   return crypto.timingSafeEqual(a, b)
 }
 
-async function receiveInbound(token, payload) {
+async function receiveInbound(ctx, token, payload) {
   const connections = await readConnections()
   const connection = connections.find((entry) => tokenMatches(entry.inboundToken, token))
   if (!connection) return fail('unknown inbound token', 403)
@@ -289,6 +388,15 @@ async function receiveInbound(token, payload) {
   messages.push(message)
   await writeInbox(messages)
 
+  if (connection.sessionId) {
+    void enqueueDelivery(connection, () => deliverToAgent(ctx, connection, {
+      text: message.text,
+      chatId: message.chatId ?? connection.label,
+      senderId: 'webhook',
+      messageId: message.id,
+    }))
+    return json({ ok: true, messageId: message.id, bridged: true })
+  }
   if (connection.autoReply) {
     try {
       await deliver(connection, `已收到：${message.text.slice(0, 80)}`)
@@ -340,8 +448,22 @@ export function createImFeature(ctx) {
     id: 'im',
     label: 'IM 机器人',
     setup() {
+      const subscribes = []
+      try {
+        const off = ctx.on?.('assistant/message', captureAssistantMessage)
+        if (typeof off === 'function') subscribes.push(off)
+      } catch (error) {
+        console.warn('[dsh-chiron][im] assistant capture unavailable', error?.message ?? error)
+      }
       void startQqConnections(ctx)
       return () => {
+        for (const off of subscribes.splice(0)) {
+          try {
+            off()
+          } catch {
+            /* ignore */
+          }
+        }
         void stopQqConnections()
       }
     },
@@ -359,6 +481,16 @@ export function createImFeature(ctx) {
           const action = String(body?.action ?? 'create')
           if (action === 'create') return createConnection(ctx, body)
           if (action === 'delete') return deleteConnection(ctx, body)
+          if (action === 'bind') {
+            const target = String(body?.sessionId ?? '')
+            const connections = await readConnections()
+            const index = connections.findIndex((entry) => entry.id === String(body?.id ?? ''))
+            if (index < 0) return fail('unknown connection', 404)
+            if (target && !ctx.get('agents')?.get?.(target)) return fail('session is not running', 409)
+            connections[index] = { ...connections[index], sessionId: target || null }
+            await writeConnections(connections)
+            return json({ connection: publicView(connections[index]) })
+          }
           if (action === 'send') return send(body)
           return fail(`unknown action: ${action}`)
         },
@@ -382,6 +514,21 @@ export function createImFeature(ctx) {
         },
       },
       {
+        path: `${API_BASE}/im/agents`,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: async () => {
+          const agents = ctx.get('agents')
+          const list = typeof agents?.list === 'function' ? agents.list() : []
+          return json({
+            agents: list.map((agent) => ({
+              id: String(agent?.session?.id ?? agent?.id ?? ''),
+              cwd: agent?.session?.header?.cwd ?? agent?.session?.cwd ?? null,
+            })),
+          })
+        },
+      },
+      {
         path: `${API_BASE}/im/inbound-url`,
         methods: ['GET'],
         requestBody: 'buffered',
@@ -399,7 +546,7 @@ export function createImFeature(ctx) {
           const url = new URL(req.url ?? '/', 'http://localhost')
           const token = url.searchParams.get('token') ?? req.headers['x-chiron-token'] ?? ''
           const payload = await readNodeBody(req)
-          const result = await receiveInbound(token, payload)
+          const result = await receiveInbound(ctx, token, payload)
           const body = await result.json()
           sendNodeJson(res, body, result.status)
         } catch (error) {

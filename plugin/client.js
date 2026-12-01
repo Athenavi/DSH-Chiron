@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.6.1'
+    const REVISION = '2.7.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -1817,6 +1817,7 @@ window.__ModuleLoader__.load({
 
     function ImView({ toast }) {
       const [connections, setConnections] = useState([])
+      const [sessions, setSessions] = useState([])
       const [messages, setMessages] = useState([])
       const [loading, setLoading] = useState(true)
       const [draft, setDraft] = useState({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
@@ -1874,6 +1875,32 @@ window.__ModuleLoader__.load({
                     },
                     h('span', { style: s.chip() }, connection.platform),
                     h('span', { style: { fontSize: 13, fontWeight: 500 } }, connection.label),
+                    h(
+                      'select',
+                      {
+                        style: { ...s.input, height: 24, fontSize: 11, maxWidth: 210 },
+                        title: '绑定到一个正在运行的会话后，该连接即可双向对话',
+                        value: connection.sessionId ?? '',
+                        onChange: async (event) => {
+                          const sessionId = event.target.value
+                          try {
+                            await api('/im/connections', { action: 'bind', id: connection.id, sessionId })
+                            await reload()
+                            toast(sessionId ? '已绑定会话，可以双向对话了' : '已解除会话绑定')
+                          } catch (cause) {
+                            toast(cause.message)
+                          }
+                        },
+                      },
+                      h('option', { value: '' }, '不绑定（只收消息）'),
+                      sessions.map((session) =>
+                        h(
+                          'option',
+                          { key: session.id, value: session.id },
+                          `${String(session.id).slice(0, 8)} · ${session.cwd ?? '无目录'}`,
+                        ),
+                      ),
+                    ),
                     h('span', { style: s.spacer }),
                     h(
                       Button,

@@ -61,6 +61,28 @@ const ctx = {
       return [...tools.keys()].map((name) => ({ name }))
     },
   },
+  events: new Map(),
+  on(name, handler) {
+    ctx.events.set(name, handler)
+    return () => ctx.events.delete(name)
+  },
+  agentCalls: [],
+  agents: {
+    list: () => [{ session: { id: 's1', cwd: '/repo' } }],
+    get: (id) =>
+      id === 's1'
+        ? {
+            session: { id: 's1' },
+            followup: async (payload) => {
+              ctx.agentCalls.push(payload)
+            },
+            whenIdle: async () => {
+              const handler = ctx.events.get('assistant/message')
+              if (handler) handler({ sessionId: 's1', content: [{ type: 'text', text: '来自 Agent 的回复' }] })
+            },
+          }
+        : undefined,
+  },
   systemPrompt: {
     variable(name, provider) {
       prompts.variables.set(name, provider)
@@ -329,6 +351,44 @@ const inbox = (await call(INBOX)).body
 check(inbox.messages.length === 1 && inbox.messages[0].text === 'hello from im', 'inbound message lands in the inbox')
 check((await call(INBOX, { method: 'POST', body: { action: 'clear' } })).status === 200, 'inbox can be cleared')
 check((await call(INBOX)).body.messages.length === 0, 'inbox is empty after clearing')
+
+/* ------------------------------------------------- 5a. two-way agent bridge */
+
+const webhookCalls = []
+const originalFetch = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  webhookCalls.push({ url: String(url), body: init?.body })
+  return { ok: true, status: 200, text: async () => '{"ok":true}' }
+}
+
+let bridgeResult = await call(IM_CONNECTIONS, {
+  method: 'POST',
+  body: { action: 'create', platform: 'generic', label: 'bridge', url: 'https://hook.example/bridge' },
+})
+const bridgeId = bridgeResult.body.connection.id
+check(bridgeResult.body.connection.sessionId === null, 'new connection starts unbound')
+
+const agentsList = (await call('/api/chiron/im/agents')).body
+check(agentsList.agents.length === 1 && agentsList.agents[0].id === 's1', 'live agents are listed for binding')
+
+check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind', id: bridgeId, sessionId: 'nope' } })).status === 409, 'binding to a dead session is refused')
+bridgeResult = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind', id: bridgeId, sessionId: 's1' } })
+check(bridgeResult.body.connection.sessionId === 's1', 'connection bound to a live session')
+
+const bridgeToken = bridgeResult.body.connection.inboundToken
+const inboundResult = await inbound(bridgeToken, { text: '你好，机器人' })
+check(inboundResult.body.bridged === true, 'inbound on a bound connection is bridged to the agent')
+
+await new Promise((resolve) => setTimeout(resolve, 60))
+check(ctx.agentCalls.length === 1, 'the agent received exactly one followup')
+check(ctx.agentCalls[0]?.content?.[0]?.text === '你好，机器人', 'followup carries the inbound text')
+check(ctx.agentCalls[0]?.source?.kind === 'user', 'followup is attributed to the user')
+
+const reply = webhookCalls.find((entry) => entry.url.includes('hook.example'))
+check(Boolean(reply), 'the assistant reply was sent back to the webhook')
+check(String(reply?.body ?? '').includes('来自 Agent 的回复'), 'reply body carries the assistant text')
+
+globalThis.fetch = originalFetch
 
 /* ------------------------------------------------------------- 5b. qq bot */
 
