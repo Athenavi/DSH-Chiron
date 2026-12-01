@@ -58,6 +58,35 @@ Object.defineProperty(globalThis, 'navigator', {
 })
 globalThis.location = { origin: 'http://localhost' }
 globalThis.document = { createElement: () => ({ click() {} }) }
+
+// Minimal selection model so the markdown rebuild can be exercised.
+const fakeFragment = {
+  nodeType: 11,
+  childNodes: [
+    {
+      nodeType: 1,
+      tagName: 'P',
+      closest: () => null,
+      querySelectorAll: () => [],
+      childNodes: [
+        {
+          nodeType: 1,
+          tagName: 'STRONG',
+          closest: () => null,
+          querySelectorAll: () => [],
+          childNodes: [{ nodeType: 3, textContent: 'bold' }],
+        },
+        { nodeType: 3, textContent: ' and plain' },
+      ],
+    },
+  ],
+}
+globalThis.window.getSelection = () => ({
+  rangeCount: 1,
+  isCollapsed: false,
+  getRangeAt: () => ({ cloneContents: () => fakeFragment }),
+  toString: () => 'bold and plain',
+})
 globalThis.URL.createObjectURL = () => 'blob:stub'
 globalThis.URL.revokeObjectURL = () => {}
 const calls = []
@@ -187,6 +216,29 @@ check(
   calls.slice(beforeEmpty).some((call) => call.url.includes('/client-note')),
   'unknown message id records a shape note',
 )
+
+/* ------------------------------------------------------- selection markdown */
+
+const capture = registered.find((entry) => entry.slot === 'conversation.chat.text-interaction')
+check(Boolean(capture), 'selection capture surface registered')
+
+const captureTree = capture.component({
+  trigger: 'contextmenu',
+  readText: () => 'bold and plain',
+  dismiss() {},
+  clearSelection() {},
+})
+const captureButton = captureTree?.props?.children?.[0]
+check(Boolean(captureButton?.props?.onClick), 'capture surface renders a save button')
+
+const beforeSelection = calls.length
+await captureButton.props.onClick({})
+await new Promise((resolve) => setTimeout(resolve, 30))
+const selectionUpload = calls.slice(beforeSelection).find((call) => call.url.includes('/media/upload'))
+check(Boolean(selectionUpload), 'selection save uploads a file')
+const savedMarkdown = selectionUpload ? Buffer.from(JSON.parse(selectionUpload.body).data, 'base64').toString('utf8') : ''
+check(savedMarkdown.includes('**bold**'), 'selection keeps markdown emphasis instead of plain text')
+check(savedMarkdown.includes('and plain'), 'selection keeps surrounding plain text')
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 if (failures > 0) process.exitCode = 1

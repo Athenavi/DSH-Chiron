@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.1.3'
+    const REVISION = '2.2.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -275,6 +275,122 @@ window.__ModuleLoader__.load({
         folderId: 'root',
         data: bytesToBase64(new TextEncoder().encode(text)),
       })
+    }
+
+    /* ------------------------------------------------ selection → markdown */
+
+    /**
+     * The chat renders Markdown to HTML, so `readText()` gives plain text and the
+     * formatting is lost. These helpers rebuild Markdown from the live DOM range
+     * (headings, emphasis, links, lists, code, quotes, tables) so a saved
+     * selection stays faithful.
+     */
+    function convertNode(node, depth) {
+      if (!node) return ''
+      if (node.nodeType === 3) return node.textContent ?? ''
+      if (node.nodeType !== 1 && node.nodeType !== 11) return ''
+
+      const children = () => [...(node.childNodes ?? [])].map((child) => convertNode(child, depth + 1)).join('')
+      if (node.nodeType === 11) return children()
+
+      const tag = String(node.tagName ?? '').toLowerCase()
+      const inner = () => children()
+
+      if (/^h[1-6]$/.test(tag)) {
+        return `${'#'.repeat(Number(tag[1]))} ${inner().trim()}\n\n`
+      }
+      switch (tag) {
+        case 'strong':
+        case 'b':
+          return `**${inner()}**`
+        case 'em':
+        case 'i':
+          return `*${inner()}*`
+        case 'del':
+        case 's':
+          return `~~${inner()}~~`
+        case 'code':
+          return node.closest?.('pre') ? inner() : `\`${inner()}\``
+        case 'pre': {
+          const body = String(node.textContent ?? '').replace(/\n$/, '')
+          return `\n\`\`\`\n${body}\n\`\`\`\n\n`
+        }
+        case 'a': {
+          const href = node.getAttribute?.('href') ?? ''
+          const text = inner()
+          return href && href !== '#' ? `[${text}](${href})` : text
+        }
+        case 'img': {
+          const alt = node.getAttribute?.('alt') ?? ''
+          const src = node.getAttribute?.('src') ?? ''
+          return `![${alt}](${src})`
+        }
+        case 'br':
+          return '\n'
+        case 'hr':
+          return '\n---\n\n'
+        case 'p':
+          return `${inner().trim()}\n\n`
+        case 'blockquote':
+          return `${inner()
+            .trim()
+            .split('\n')
+            .map((line) => `> ${line}`)
+            .join('\n')}\n\n`
+        case 'ul':
+        case 'ol': {
+          const ordered = tag === 'ol'
+          let index = 1
+          const rows = []
+          for (const child of [...(node.childNodes ?? [])]) {
+            if (child.nodeType !== 1 || String(child.tagName).toLowerCase() !== 'li') continue
+            const body = convertNode(child, depth + 1).trim().replace(/\n{2,}/g, '\n  ')
+            rows.push(`${ordered ? `${index}.` : '-'} ${body}`)
+            index += 1
+          }
+          return `${rows.join('\n')}\n\n`
+        }
+        case 'li':
+          return inner()
+        case 'table': {
+          const rows = [...(node.querySelectorAll?.('tr') ?? [])]
+          if (rows.length === 0) return inner()
+          const lines = rows.map((row) => {
+            const cells = [...(row.querySelectorAll?.('th,td') ?? [])].map((cell) =>
+              String(cell.textContent ?? '').trim().replace(/\|/g, '\\|'),
+            )
+            return `| ${cells.join(' | ')} |`
+          })
+          const width = (rows[0].querySelectorAll?.('th,td') ?? []).length || 1
+          lines.splice(1, 0, `| ${Array.from({ length: width }, () => '---').join(' | ')} |`)
+          return `${lines.join('\n')}\n\n`
+        }
+        case 'script':
+        case 'style':
+        case 'button':
+          return ''
+        default:
+          return inner()
+      }
+    }
+
+    /** Markdown for the current selection, or '' when nothing is selected. */
+    function selectionMarkdown() {
+      try {
+        const selection = window.getSelection?.()
+        if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return ''
+        const range = selection.getRangeAt(0)
+        const fragment = range.cloneContents()
+        const markdown = convertNode(fragment, 0).replace(/\n{3,}/g, '\n\n').trim()
+        if (markdown) return markdown
+      } catch {
+        /* fall back to plain text below */
+      }
+      try {
+        return String(window.getSelection?.() ?? '').trim()
+      } catch {
+        return ''
+      }
     }
 
     /**
@@ -1883,7 +1999,9 @@ window.__ModuleLoader__.load({
             style: { height: 26, fontSize: 12 },
             disabled: busy,
             onClick: async () => {
-              const text = typeof readText === 'function' ? readText() : null
+              // Markdown is rebuilt from the live DOM range before anything clears
+              // the selection; readText() alone would save plain text.
+              const text = selectionMarkdown() || (typeof readText === 'function' ? readText() : null)
               if (!text || !text.trim()) {
                 toastBus.push('没有可保存的选中文本')
                 return
@@ -1892,7 +2010,8 @@ window.__ModuleLoader__.load({
               try {
                 const stamp = new Date().toISOString().replace(/[:.]/g, '-')
                 await saveTextToLibrary(text, `selection-${stamp}.md`)
-                toastBus.push(`已保存 ${text.length} 字到媒体库`)
+                note('selection-saved', { length: text.length, markdown: text !== readText?.() })
+                toastBus.push(`已保存到媒体库（${text.length} 字，保留 Markdown）`)
                 clearSelection?.()
                 dismiss?.()
               } catch (cause) {
