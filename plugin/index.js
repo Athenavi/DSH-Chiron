@@ -20,7 +20,6 @@ import { homeDir, readJson, writeJson } from './host/store.js'
 import { API_BASE, json, readJson as readBody, fail } from './host/http.js'
 import { createCredentialsFeature } from './host/features/credentials.js'
 import { createMediaFeature } from './host/features/media.js'
-import { createImFeature } from './host/features/im.js'
 import { createPersonasFeature, primePersonas } from './host/features/personas.js'
 
 export const name = 'chiron'
@@ -28,7 +27,6 @@ export const inject = [
   'connection',
   'commands',
   'credentials',
-  'webServer',
   'tools',
   'agents',
   'agentLoop',
@@ -41,10 +39,9 @@ const FEATURES = {
   personas: { label: '人格', create: createPersonasFeature },
   credentials: { label: 'Git 凭据', create: createCredentialsFeature },
   media: { label: '媒体库', create: createMediaFeature },
-  im: { label: 'IM 机器人', create: createImFeature },
 }
 
-const DEFAULTS = { version: 1, features: { personas: true, credentials: true, media: true, im: false }, tools: { gitPush: false } }
+const DEFAULTS = { version: 1, features: { personas: true, credentials: true, media: true }, tools: { gitPush: false } }
 
 const settingsFile = () => path.join(homeDir(), 'settings.json')
 
@@ -97,15 +94,7 @@ export function apply(ctx) {
       for (const tool of feature.tools ?? []) {
         disposers.push(ctx.tools.register(tool))
       }
-      if (feature.listener) {
-        disposers.push(
-          ctx.webServer.register({
-            kind: 'exact',
-            path: feature.listener.path,
-            handler: feature.listener.handler,
-          }),
-        )
-      }
+
       state.mounted.set(id, disposers)
       delete state.errors[id]
     } catch (error) {

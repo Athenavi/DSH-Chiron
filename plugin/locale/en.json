@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Chiron",
-    "description": "Three independently switchable features: Git credentials, an encrypted media library, and an IM webhook bridge.",
     "detail": "docs/DETAIL.md"
   }
 }

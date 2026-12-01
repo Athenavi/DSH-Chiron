@@ -8,10 +8,8 @@
 { "version": 1, "features": { "credentials": true, "media": true, "im": false } }
 ```
 
-- **开**：`apply` 阶段或切换瞬间注册该功能的 fetch 路由、命令、（IM 的）公开监听。
 - **关**：立即 dispose 上述注册，路由返回 404，命令消失；数据文件保留，再次打开即恢复。
 - 不改 profile 的 `cordis.patch.yml`，也不要求重启 Host。
-- 默认值：凭据开、媒体开、IM 关（IM 需要外部 webhook 地址，默认不启用）。
 
 ## 2. Git 凭据
 
@@ -45,16 +43,12 @@
 - 作用域：全局（不随项目/会话）。
 - **未实现（下一步）**：主密钥与账号身份绑定 → 离线拒绝解锁（当前主密钥为本地随机值，落盘在 keystore）。
 
-## 4. IM 桥
 
 | 接口 | 方法 | 语义 |
 |---|---|---|
-| `/api/chiron/im/connections` | GET | 连接列表（含 inboundToken） |
 | 同上 | POST `{action:'create'}` | 平台（dingtalk/feishu/generic）、URL、加签 secret、autoReply |
 | 同上 | POST `{action:'delete'}` | 删除 |
 | 同上 | POST `{action:'send', id, text}` | 出站发送（自动加签） |
-| `/api/chiron/im/inbox` | GET / POST `{action:'clear'}` | 入站消息（上限 200） |
-| `/chiron-im/inbound?token=` | POST | **公开**入站监听；token 常时比较；只写收件箱，可自动回执 |
 
 加签实现：
 

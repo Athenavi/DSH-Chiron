@@ -158,16 +158,12 @@ const CREDS = '/api/chiron/credentials/entries'
 const TREE = '/api/chiron/media/tree'
 const UPLOAD = '/api/chiron/media/upload'
 const DOWNLOAD = '/api/chiron/media/download'
-const IM_CONNECTIONS = '/api/chiron/im/connections'
-const INBOX = '/api/chiron/im/inbox'
 
 /* -------------------------------------------------------------- 1. defaults */
 
 let status = (await call(FEATURES)).body
 check(status.features.credentials.enabled === true && status.features.credentials.mounted === true, 'credentials on by default')
 check(status.features.media.enabled === true && status.features.media.mounted === true, 'media on by default')
-check(status.features.im.enabled === false && status.features.im.mounted === false, 'im off by default')
-check(!routes.has(IM_CONNECTIONS), 'im routes absent while disabled')
 check(commands.has('git-cred') && commands.has('chiron-media') && commands.has('chiron'), 'commands mounted for enabled features')
 check(!tools.has('git_push'), 'git_push stays unregistered by default (D3 plan B)')
 let optionsResult = await call('/api/chiron/options')
@@ -183,11 +179,6 @@ check((await call('/api/chiron/options', { method: 'POST', body: { key: 'gitPush
 
 /* ------------------------------------------------------------- 2. toggling */
 
-status = (await call(FEATURES, { method: 'POST', body: { id: 'im', enabled: true } })).body
-check(status.features.im.mounted === true, 'toggling im on mounts it')
-check(routes.has(IM_CONNECTIONS), 'im route appears after enabling')
-check(listeners.has('/chiron-im/inbound'), 'public inbound listener appears after enabling')
-
 status = (await call(FEATURES, { method: 'POST', body: { id: 'media', enabled: false } })).body
 check(status.features.media.mounted === false, 'toggling media off unmounts it')
 check(!routes.has(TREE), 'media route disappears after disabling')
@@ -197,10 +188,10 @@ status = (await call(FEATURES, { method: 'POST', body: { id: 'media', enabled: t
 check(status.features.media.mounted === true && routes.has(TREE), 'media can be re-enabled')
 
 const persisted = JSON.parse(await fs.readFile(path.join(home, 'dsh-chiron', 'settings.json'), 'utf8'))
-check(persisted.features.im === true && persisted.features.media === true, 'toggle state persists to settings.json')
+check(persisted.features.media === true, 'toggle state persists to settings.json')
 
 check((await call(FEATURES, { method: 'POST', body: { id: 'nope', enabled: true } })).status === 400, 'unknown feature rejected')
-check((await call(FEATURES, { method: 'POST', body: { id: 'im', enabled: 'yes' } })).status === 400, 'non-boolean toggle rejected')
+check((await call(FEATURES, { method: 'POST', body: { id: 'media', enabled: 'yes' } })).status === 400, 'non-boolean toggle rejected')
 
 /* --------------------------------------------------------- 3. personas */
 
@@ -331,135 +322,6 @@ check(extractResult.status === 404, 'extract rejects an unknown id')
 const keepId = (await call(UPLOAD, { method: 'POST', body: { name: 'preview-src.txt', mime: 'text/plain', data: Buffer.from('keep me').toString('base64') } })).body.item.id
 extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: { id: keepId } })
 check(extractResult.status === 409, 'extract reports a missing working directory instead of guessing')
-
-/* ------------------------------------------------------------------- 5. im */
-
-result = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'create', platform: 'generic', label: 'test', url: 'https://example.invalid/hook' } })
-const connection = result.body.connection
-check(result.status === 200 && connection.inboundToken.length >= 16, 'im connection created with inbound token')
-check(!('secret' in connection), 'connection view never returns the secret')
-
-const listener = listeners.get('/chiron-im/inbound')
-const inbound = async (token, payload) => {
-  const req = Readable(payload)
-  req.method = 'POST'
-  req.url = `/chiron-im/inbound?token=${token}`
-  req.headers = {}
-  const response = captureResponse()
-  await listener.handler(req, response.res)
-  return response.result()
-}
-check(Boolean(listener), 'inbound listener registered')
-result = await inbound('wrong-token', { text: 'nope' })
-check(result.status === 403, 'inbound rejects a wrong token')
-result = await inbound(connection.inboundToken, { text: 'hello from im' })
-check(result.status === 200 && result.body.ok === true, 'inbound accepts the right token')
-const inbox = (await call(INBOX)).body
-check(inbox.messages.length === 1 && inbox.messages[0].text === 'hello from im', 'inbound message lands in the inbox')
-check((await call(INBOX, { method: 'POST', body: { action: 'clear' } })).status === 200, 'inbox can be cleared')
-check((await call(INBOX)).body.messages.length === 0, 'inbox is empty after clearing')
-
-/* ------------------------------------------------- 5a. two-way agent bridge */
-
-const webhookCalls = []
-const originalFetch = globalThis.fetch
-globalThis.fetch = async (url, init) => {
-  webhookCalls.push({ url: String(url), body: init?.body })
-  return { ok: true, status: 200, text: async () => '{"ok":true}' }
-}
-
-let bridgeResult = await call(IM_CONNECTIONS, {
-  method: 'POST',
-  body: { action: 'create', platform: 'generic', label: 'bridge', url: 'https://hook.example/bridge' },
-})
-const bridgeId = bridgeResult.body.connection.id
-check(bridgeResult.body.connection.sessionId === null, 'new connection starts unbound')
-
-const agentsList = (await call('/api/chiron/im/agents')).body
-check(agentsList.agents.length === 1 && agentsList.agents[0].id === 's1', 'live agents are listed for binding')
-
-check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind', id: bridgeId, sessionId: 'nope' } })).status === 409, 'binding to a dead session is refused')
-bridgeResult = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind', id: bridgeId, sessionId: 's1' } })
-check(bridgeResult.body.connection.sessionId === 's1', 'connection bound to a live session')
-
-const bridgeToken = bridgeResult.body.connection.inboundToken
-const inboundResult = await inbound(bridgeToken, { text: '你好，机器人' })
-check(inboundResult.body.bridged === true, 'inbound on a bound connection is bridged to the agent')
-
-await new Promise((resolve) => setTimeout(resolve, 60))
-check(ctx.agentCalls.length === 1, 'the agent received exactly one followup')
-check(ctx.agentCalls[0]?.content?.[0]?.text === '你好，机器人', 'followup carries the inbound text')
-check(ctx.agentCalls[0]?.source?.kind === 'user', 'followup is attributed to the user')
-
-const reply = webhookCalls.find((entry) => entry.url.includes('hook.example'))
-check(Boolean(reply), 'the assistant reply was sent back to the webhook')
-check(String(reply?.body ?? '').includes('来自 Agent 的回复'), 'reply body carries the assistant text')
-
-globalThis.fetch = originalFetch
-
-/* ------------------------------------- 5d. bind codes, dedupe and rate limits */
-
-const codeResult = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 's1' } })
-check(/^\d{6}$/.test(codeResult.body.code ?? ''), 'bind code issued as six digits')
-check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 'dead' } })).status === 409, 'bind code refused for a dead session')
-const autoCreated = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: '' } })
-check(/^\d{6}$/.test(autoCreated.body.code ?? ''), 'bind code auto-creates a session when none is selected')
-check(String(autoCreated.body.sessionId ?? '').startsWith('session-'), 'auto-created session id is returned')
-check(ctx.createdSessions.length === 1, 'agentLoop.create was called once for the auto-created session')
-check(typeof ctx.createdSessions[0]?.meta?.cwd === 'string', 'auto-created session carries a cwd')
-
-const badCode = await inbound(bridgeToken, { text: '/bind 000000', chatId: 'chat-a' })
-check(/无效|过期/.test(badCode.body.command ?? ''), 'wrong bind code is rejected')
-
-const goodCode = await inbound(bridgeToken, { text: `/bind ${codeResult.body.code}`, chatId: 'chat-a' })
-check(/已绑定/.test(goodCode.body.command ?? ''), 'correct bind code binds the chat')
-check((await inbound(bridgeToken, { text: `/bind ${codeResult.body.code}`, chatId: 'chat-b' })).body.command?.includes('无效'), 'a burnt code cannot bind a second chat')
-
-const bridgeToken2 = bridgeToken
-const beforeChatMessage = ctx.agentCalls.length
-const chatMessage = await inbound(bridgeToken2, { text: '绑定后的消息', chatId: 'chat-a' })
-check(chatMessage.body.bridged === true, 'a bound chat is bridged without a connection-level session')
-await new Promise((resolve) => setTimeout(resolve, 60))
-check(ctx.agentCalls.length === beforeChatMessage + 1, 'the bound chat reached the agent')
-
-const duplicate = await inbound(bridgeToken2, { text: '重复事件', chatId: 'chat-a', eventId: 'evt-1' })
-const duplicateAgain = await inbound(bridgeToken2, { text: '重复事件', chatId: 'chat-a', eventId: 'evt-1' })
-check(duplicate.body.bridged === true && duplicateAgain.body.duplicate === true, 'the same event id is processed once')
-
-let limited = false
-for (let index = 0; index < 30; index += 1) {
-  const attempt = await inbound(bridgeToken2, { text: `spam ${index}`, chatId: 'chat-flood' })
-  if (attempt.status === 429) {
-    limited = true
-    break
-  }
-}
-check(limited, 'a chat flooding the webhook is rate limited')
-
-const unboundText = await inbound(bridgeToken2, { text: '/unbind', chatId: 'chat-a' })
-check(/解除/.test(unboundText.body.command ?? ''), '/unbind clears the chat binding')
-
-/* ------------------------------------------------------------- 5b. qq bot */
-
-check(
-  (await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'create', platform: 'qq', label: 'q', url: 'https://x' } })).status === 400,
-  'qq connection requires appId',
-)
-let qqResult = await call(IM_CONNECTIONS, {
-  method: 'POST',
-  body: { action: 'create', platform: 'qq', label: 'qq-bot', appId: '102000000', secret: 'qq-secret', sandbox: true },
-})
-check(qqResult.status === 200 && qqResult.body.connection.appId === '102000000', 'qq connection created with appId')
-check(qqResult.body.connection.sandbox === true, 'qq sandbox flag stored')
-check(qqResult.body.connection.hasSecret === true, 'qq connection reports a stored secret')
-check(!JSON.stringify(qqResult.body).includes('qq-secret'), 'qq connection view never returns the secret')
-const qqConnections = await fs.readFile(path.join(home, 'dsh-chiron', 'im', 'connections.json'), 'utf8')
-check(!qqConnections.includes('qq-secret'), 'connections.json holds no qq appSecret')
-check([...records.keys()].some((key) => key.startsWith('dsh-chiron-im/')), 'qq appSecret stored as a credential record')
-
-const qqId = qqResult.body.connection.id
-check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'delete', id: qqId } })).status === 200, 'qq connection deleted')
-check(![...records.keys()].some((key) => key.endsWith(qqId)), 'deleting a qq connection removes its credential record')
 
 /* --------------------------------------------------------------- 6. cleanup */
 
