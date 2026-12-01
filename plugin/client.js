@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.6.0'
+    const REVISION = '2.6.1'
 
     /* --------------------------------------------------------------- design */
 
@@ -1991,7 +1991,7 @@ window.__ModuleLoader__.load({
               Button,
               {
                 kind: 'primary',
-                disabled: busy || !draft.url.trim(),
+                disabled: busy || (draft.platform === 'qq' ? !String(draft.appId ?? '').trim() || !String(draft.secret ?? '').trim() : !draft.url.trim()),
                 onClick: async () => {
                   setBusy(true)
                   try {

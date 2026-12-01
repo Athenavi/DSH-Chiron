@@ -161,6 +161,8 @@ async function createConnection(ctx, body) {
   const connections = await readConnections()
   connections.push(connection)
   await writeConnections(connections)
+  // A QQ connection is usable without a reload: the gateway client starts now.
+  if (platform === 'qq') void startQqConnections(ctx)
   return json({ connection: publicView(connection) })
 }
 
@@ -170,6 +172,15 @@ async function deleteConnection(ctx, body) {
   const next = connections.filter((entry) => entry.id !== id)
   if (next.length === connections.length) return fail('unknown connection', 404)
   await writeConnections(next)
+  const runtime = qqRuntime.get(id)
+  if (runtime) {
+    try {
+      await runtime.client.stop()
+    } catch {
+      /* ignore */
+    }
+    qqRuntime.delete(id)
+  }
   try {
     await ctx.credentials.deleteRecord(`${QQ_SECRET_OWNER}/${id}`)
   } catch {
