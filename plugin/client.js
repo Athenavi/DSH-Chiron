@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.4.0'
+    const REVISION = '2.5.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -853,6 +853,7 @@ window.__ModuleLoader__.load({
     function CredentialsView({ toast }) {
       const [entries, setEntries] = useState([])
       const [loading, setLoading] = useState(true)
+      const [tools, setTools] = useState({ gitPush: false })
       const [draft, setDraft] = useState({ host: '', kind: 'https-token', label: '', username: '' })
       const [secretFor, setSecretFor] = useState(null)
       const [secretValue, setSecretValue] = useState('')
@@ -862,6 +863,8 @@ window.__ModuleLoader__.load({
         try {
           const body = await api('/credentials/entries')
           setEntries(Array.isArray(body.entries) ? body.entries : [])
+          const options = await api('/options')
+          setTools(options.tools ?? { gitPush: false })
         } catch (cause) {
           toast(cause.message)
         } finally {
@@ -889,6 +892,36 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        h(
+          'div',
+          { style: s.card },
+          h(
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '模型权限'),
+            h('span', { style: s.chip(tools.gitPush ? 'warn' : 'ok') }, tools.gitPush ? '模型可 push' : '仅限人工'),
+            h('span', { style: s.spacer }),
+            h(Switch, {
+              checked: Boolean(tools.gitPush),
+              onChange: async (next) => {
+                try {
+                  const result = await api('/options', { key: 'gitPush', value: next })
+                  setTools(result.tools ?? { gitPush: next })
+                  toast(next ? '已允许模型调用 git_push' : '已收回模型的 push 权限')
+                } catch (cause) {
+                  toast(cause.message)
+                }
+              },
+            }),
+          ),
+          h(
+            'p',
+            { style: s.meta },
+            tools.gitPush
+              ? '模型可调用 git_push，受「主机绑定 + 每分钟 1 次 / 每小时 5 次 + 审计」约束。审批卡尚未接入，建议只在受控仓库开启。'
+              : '默认关闭：只有你能用 /git-push。开启后模型可调用 git_push，同样受绑定、频次与审计约束。',
+          ),
+        ),
         h(
           'div',
           { style: s.card },

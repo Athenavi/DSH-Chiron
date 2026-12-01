@@ -33,7 +33,7 @@ const FEATURES = {
   im: { label: 'IM 机器人', create: createImFeature },
 }
 
-const DEFAULTS = { version: 1, features: { personas: true, credentials: true, media: true, im: false } }
+const DEFAULTS = { version: 1, features: { personas: true, credentials: true, media: true, im: false }, tools: { gitPush: false } }
 
 const settingsFile = () => path.join(homeDir(), 'settings.json')
 
@@ -43,7 +43,10 @@ function normalizeSettings(raw) {
     const value = raw?.features?.[id]
     features[id] = typeof value === 'boolean' ? value : DEFAULTS.features[id]
   }
-  return { version: 1, features }
+  // D3 plan B: model-facing tools are opt-in; see docs/D3-git-push-exposure.md
+  const gitPush = raw?.tools?.gitPush
+  const tools = { gitPush: typeof gitPush === 'boolean' ? gitPush : DEFAULTS.tools.gitPush }
+  return { version: 1, features, tools }
 }
 
 function safeDispose(dispose) {
@@ -67,7 +70,7 @@ export function apply(ctx) {
     if (state.mounted.has(id)) return
     const definition = FEATURES[id]
     if (!definition) return
-    const feature = definition.create(ctx)
+    const feature = definition.create(ctx, { settings: () => state.settings })
     const disposers = []
     try {
       for (const route of feature.routes ?? []) {
@@ -117,6 +120,7 @@ export function apply(ctx) {
 
   const status = () => ({
     ready: state.ready,
+    tools: { ...state.settings.tools },
     features: Object.fromEntries(
       Object.entries(FEATURES).map(([id, definition]) => [
         id,
@@ -152,6 +156,25 @@ export function apply(ctx) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async () => json(status()),
+    },
+    {
+      // Model-facing tool switches (D3 plan B). Remounting the owning feature is
+      // what actually adds or removes the tool registration.
+      path: `${API_BASE}/options`,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        if (request.method === 'GET') return json({ tools: { ...state.settings.tools } })
+        const body = await readBody(request)
+        const key = String(body?.key ?? '')
+        if (key !== 'gitPush') return fail('unknown option')
+        if (typeof body?.value !== 'boolean') return fail('value must be a boolean')
+        state.settings.tools.gitPush = body.value
+        await writeJson(settingsFile(), state.settings)
+        unmount('credentials')
+        reconcile()
+        return json({ tools: { ...state.settings.tools } })
+      },
     },
     {
       path: `${API_BASE}/client-hello`,

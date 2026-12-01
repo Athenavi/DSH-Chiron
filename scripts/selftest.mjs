@@ -140,10 +140,17 @@ check(status.features.media.enabled === true && status.features.media.mounted ==
 check(status.features.im.enabled === false && status.features.im.mounted === false, 'im off by default')
 check(!routes.has(IM_CONNECTIONS), 'im routes absent while disabled')
 check(commands.has('git-cred') && commands.has('chiron-media') && commands.has('chiron'), 'commands mounted for enabled features')
-check(tools.has('git_push'), 'git_push tool registered while credentials are enabled')
+check(!tools.has('git_push'), 'git_push stays unregistered by default (D3 plan B)')
+let optionsResult = await call('/api/chiron/options')
+check(optionsResult.body.tools.gitPush === false, 'options report the tool switch as off')
+optionsResult = await call('/api/chiron/options', { method: 'POST', body: { key: 'gitPush', value: true } })
+check(optionsResult.body.tools.gitPush === true, 'tool switch can be turned on')
+check(tools.has('git_push'), 'turning the switch on registers git_push')
 const pushTool = tools.get('git_push')
 check(Array.isArray(pushTool.parameters?.required) && pushTool.parameters.required.includes('cwd'), 'git_push requires cwd')
 check(typeof pushTool.output?.render === 'function', 'git_push declares an output renderer')
+check((await call('/api/chiron/options', { method: 'POST', body: { key: 'nope', value: true } })).status === 400, 'unknown option rejected')
+check((await call('/api/chiron/options', { method: 'POST', body: { key: 'gitPush', value: 'yes' } })).status === 400, 'non-boolean option rejected')
 
 /* ------------------------------------------------------------- 2. toggling */
 
@@ -228,6 +235,18 @@ check(/does not exist/.test(pushResult.body.message), 'push into a missing direc
 pushResult = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: home, remote: 'https://evil.example/x.git' } })
 check(/configured remote name/.test(pushResult.body.message), 'push with a remote URL is refused')
 check(!JSON.stringify(pushResult.body).includes('ghp_selftest'), 'push refusal never echoes a secret')
+
+// Rate limit + audit (D3 plan B): the first attempt consumes the per-cwd quota.
+const quotaCwd = path.join(home, 'quota-repo')
+await fs.mkdir(quotaCwd, { recursive: true })
+const firstAttempt = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: quotaCwd } })
+check(firstAttempt.status === 400, 'first push attempt fails on the missing remote')
+const secondAttempt = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: quotaCwd } })
+check(/频繁/.test(secondAttempt.body.message), 'second push within a minute is rate limited')
+const auditFile = path.join(home, 'dsh-chiron', 'audit', 'git-push.log')
+const auditText = await fs.readFile(auditFile, 'utf8')
+check(auditText.includes('"outcome":"refused"'), 'refused push is audited')
+check(auditText.includes('"outcome":"rate-limited"'), 'rate-limited push is audited')
 
 /* ---------------------------------------------------------------- 4. media */
 

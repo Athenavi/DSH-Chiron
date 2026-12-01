@@ -56,7 +56,42 @@
 
 建议顺序：**先做 P1（QQ）跑通"验签 → 映射 → 绑定 → 回复"全链路**，再把微信按同样抽象补进来；不要一开始同时接两个平台，签名与事件模型差异会把调试时间翻倍。
 
-## 5. 需要拍板
+## 5. chiron-desktop 的实现细节（源码结论，可直接照抄设计）
+
+参考：`internal/im/qq/{adapter,gateway,intents,keyboard}.go`、`internal/im/weixin/{weixin,weixin_login}.go`。
+
+### QQ（官方 Bot API v2 + WebSocket 网关）
+
+| 项 | 值 |
+|---|---|
+| 取 token | `POST https://bots.qq.com/app/getAppAccessToken`（appId + appSecret → access_token + 过期时间） |
+| REST 基址 | `https://api.sgroup.qq.com`；沙箱 `https://sandbox.api.sgroup.qq.com` |
+| 网关 | `wss://api.sgroup.qq.com/websocket` |
+| 协议 | op 码：`0` Dispatch / `1` Heartbeat / `2` Identify / `6` Resume / `7` Reconnect / `9` Invalid / `10` Hello / `11` HeartbeatAck；心跳 5s–60s |
+| Intents | guilds `1<<0`、guildMembers `1<<1`、私域消息 `1<<9`、私信 `1<<12`、群与 C2C `1<<25`、公域消息 `1<<30`；**私域被拒后回退公域**（`intents.go` 的 fallback 逻辑） |
+| 事件 | `MESSAGE_CREATE`（频道）、`AT_MESSAGE_CREATE`（群 @）、`C2C_MESSAGE_CREATE`（私聊）、`DIRECT_MESSAGE_CREATE` |
+| 被动回复 | 一条入站消息最多 **5 条**被动回复；单条按 **1500 字节**切块；超出追加截断提示 |
+| 细节 | 会剥掉 ```markdown 包裹的代码围栏；有 inline keyboard 审批（Chiron 用它做"批准/拒绝"按钮） |
+| 断线 | 保存 `session_id` + `seq` 走 Resume，失败再 Identify |
+
+### 微信（iLink Bot 协议，非官方文档但被 chiron 采用）
+
+| 项 | 值 |
+|---|---|
+| 基址 | 默认 `https://ilinkai.weixin.qq.com`（登录后可换 `base_url`） |
+| 收消息 | `POST /ilink/bot/getupdates`（**长轮询**，带 `update_id` 游标） |
+| 发消息 | `POST /ilink/bot/sendmessage`（含 `context_token` 才在会话内） |
+| 正在输入 | `POST /ilink/bot/sendtyping` |
+| 媒体 | `POST /ilink/bot/getuploadurl` 拿上传地址 |
+| 登录 | `POST /ilink/bot/get_bot_qrcode` + 轮询 `/ilink/bot/get_qrcode_status`（**扫码登录**） |
+| 头 | `appid: bot`、client version `(2<<16)|(2<<8)`、channel version `2.2.0` |
+| 消息类型 | item text `1`；bot 消息 `2`；完成态 `2` |
+| 账号持久化 | `{token, base_url, user_id}` 存 `weixin/accounts/<id>.json` |
+| 安全默认 | **DM 仅 allowlist 开放，群聊默认关闭** |
+
+**移植要点**：QQ 是"网关推送"，微信是"长轮询拉取"。前者需要 WebSocket + 心跳 + Resume（Node 24 已有全局 `WebSocket`），后者只需要定时 `fetch` + 游标；两者都不需要引入第三方 SDK。
+
+## 6. 需要拍板
 
 - QQ 机器人是否有开发者资质/沙箱账号？
 - 微信是走**企业微信机器人（仅通知）**、**企业微信应用（双向）**，还是**第三方个人号网关**？

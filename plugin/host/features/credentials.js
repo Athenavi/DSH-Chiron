@@ -15,7 +15,8 @@
 import crypto from 'node:crypto'
 import path from 'node:path'
 
-import { homeDir, readJson, writeJson, ids } from '../store.js'
+import fs from 'node:fs/promises'
+import { homeDir, readJson, writeJson, ids, ensureDir } from '../store.js'
 import { API_BASE, readJson as readBody, fail, json, safeSegment } from '../http.js'
 import { splitHost, sanitizeOutput, readRemoteUrl, buildPushEnv, runGit } from '../git.js'
 
@@ -173,6 +174,34 @@ async function resolveFor(ctx, cwd, remote) {
   return { entry, secret, remoteUrl: remoteResult.url, host: parsed.host }
 }
 
+/* ------------------------------------------------------- quota + audit */
+
+const pushAttempts = new Map()
+
+/** One push per repository per minute, five per hour (D3 plan B). */
+function consumePushQuota(cwd) {
+  const now = Date.now()
+  const recent = (pushAttempts.get(cwd) ?? []).filter((at) => now - at < 60 * 60 * 1000)
+  if (recent.some((at) => now - at < 60 * 1000)) {
+    return { ok: false, message: 'push 过于频繁：同一仓库每分钟最多 1 次，请稍后再试' }
+  }
+  if (recent.length >= 5) {
+    return { ok: false, message: 'push 过于频繁：同一仓库每小时最多 5 次，请稍后再试' }
+  }
+  recent.push(now)
+  pushAttempts.set(cwd, recent)
+  return { ok: true }
+}
+
+async function auditPush(record) {
+  try {
+    const directory = await ensureDir(path.join(homeDir(), 'audit'))
+    const line = JSON.stringify({ at: new Date().toISOString(), ...record })
+    await fs.appendFile(path.join(directory, 'git-push.log'), `${line}\n`, 'utf8')
+  } catch {
+    /* auditing must not break the push */
+  }
+}
 export async function pushWithCredential(ctx, args) {
   const cwd = String(args?.cwd ?? '').trim()
   if (!cwd) return { ok: false, message: 'cwd is required (absolute path of the repository)' }
@@ -195,8 +224,17 @@ export async function pushWithCredential(ctx, args) {
     return { ok: false, message: 'branch name contains unsupported characters' }
   }
 
+  const quota = consumePushQuota(cwd)
+  if (!quota.ok) {
+    await auditPush({ outcome: 'rate-limited', cwd, remote })
+    return { ok: false, message: quota.message }
+  }
+
   const resolved = await resolveFor(ctx, cwd, remote)
-  if (resolved.error) return { ok: false, message: resolved.error }
+  if (resolved.error) {
+    await auditPush({ outcome: 'refused', cwd, remote, reason: resolved.error })
+    return { ok: false, message: resolved.error }
+  }
 
   const { env, cleanup } = await buildPushEnv(resolved.entry, resolved.secret)
   try {
@@ -205,6 +243,14 @@ export async function pushWithCredential(ctx, args) {
     if (branch) args_.push(branch)
     const pushed = await runGit(args_, { cwd, env, timeoutMs: 120_000 })
     const output = sanitizeOutput(`${pushed.stdout}\n${pushed.stderr}`).trim()
+    await auditPush({
+      outcome: pushed.code === 0 ? 'pushed' : 'failed',
+      cwd,
+      remote,
+      branch: branch || '(current)',
+      host: resolved.host,
+      exitCode: pushed.code,
+    })
     return {
       ok: pushed.code === 0,
       message: pushed.code === 0
@@ -256,7 +302,8 @@ function pushTool(ctx) {
 
 /* ----------------------------------------------------------------- feature */
 
-export function createCredentialsFeature(ctx) {
+export function createCredentialsFeature(ctx, runtime) {
+  const toolsEnabled = runtime?.settings?.()?.tools?.gitPush === true
   return {
     id: 'credentials',
     label: 'Git 凭据',
@@ -287,7 +334,7 @@ export function createCredentialsFeature(ctx) {
         },
       },
     ],
-    tools: [pushTool(ctx)],
+    tools: toolsEnabled ? [pushTool(ctx)] : [],
     commands: [
       {
         name: 'git-cred',
