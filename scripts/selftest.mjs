@@ -1,0 +1,258 @@
+/**
+ * Host self-test for the dsh-chiron bundle.
+ *
+ * Drives `plugin/index.js` with a stub Context so feature toggling, the three
+ * features, and their persistence can be checked without a browser or a running
+ * Harness. The bundle must already be present at ../plugin relative to this file.
+ *
+ * Run: node scripts/selftest.mjs
+ */
+
+import os from 'node:os'
+import path from 'node:path'
+import fs from 'node:fs/promises'
+import { Readable as NodeReadable } from 'node:stream'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const pluginEntry = path.join(here, '..', 'plugin', 'index.js')
+
+const home = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-chiron-test-'))
+process.env.DSH_HOME = home
+
+let failures = 0
+const check = (condition, message) => {
+  console.log(`${condition ? 'ok  ' : 'FAIL'} ${message}`)
+  if (!condition) failures += 1
+}
+
+/* ------------------------------------------------------------------ stub ctx */
+
+const routes = new Map()
+const commands = new Map()
+const listeners = new Map()
+const records = new Map()
+
+const ctx = {
+  connection: {
+    fetch: {
+      register(route) {
+        routes.set(route.path, route)
+        return async () => {
+          routes.delete(route.path)
+        }
+      },
+    },
+  },
+  commands: {
+    register(definition) {
+      commands.set(definition.name, definition)
+      return () => commands.delete(definition.name)
+    },
+  },
+  webServer: {
+    register(route) {
+      listeners.set(route.path, route)
+      return () => listeners.delete(route.path)
+    },
+  },
+  credentials: {
+    async readRecord(key) {
+      return records.get(key)
+    },
+    async describeRecord(key) {
+      return { configured: records.has(key), writable: true }
+    },
+    async modifyRecord(key, mutate) {
+      const next = await mutate(records.get(key))
+      if (next === undefined) return undefined
+      records.set(key, next)
+      return next
+    },
+    async deleteRecord(key) {
+      records.delete(key)
+    },
+  },
+  get(name) {
+    return ctx[name]
+  },
+  effect(fn) {
+    return fn()
+  },
+}
+
+/* ------------------------------------------------------------------- driver */
+
+const plugin = await import(pathToFileURL(pluginEntry).href)
+plugin.apply(ctx)
+await new Promise((resolve) => setTimeout(resolve, 120))
+
+const call = async (routePath, { method = 'GET', body } = {}) => {
+  const route = routes.get(routePath.split('?')[0])
+  if (!route) throw new Error(`route not mounted: ${routePath}`)
+  const request = new Request(`http://host${routePath}`, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const response = await route.fetch(request)
+  const text = await response.text()
+  return { status: response.status, body: text ? JSON.parse(text) : undefined }
+}
+
+const FEATURES = '/api/chiron/features'
+const CREDS = '/api/chiron/credentials/entries'
+const TREE = '/api/chiron/media/tree'
+const UPLOAD = '/api/chiron/media/upload'
+const DOWNLOAD = '/api/chiron/media/download'
+const IM_CONNECTIONS = '/api/chiron/im/connections'
+const INBOX = '/api/chiron/im/inbox'
+
+/* -------------------------------------------------------------- 1. defaults */
+
+let status = (await call(FEATURES)).body
+check(status.features.credentials.enabled === true && status.features.credentials.mounted === true, 'credentials on by default')
+check(status.features.media.enabled === true && status.features.media.mounted === true, 'media on by default')
+check(status.features.im.enabled === false && status.features.im.mounted === false, 'im off by default')
+check(!routes.has(IM_CONNECTIONS), 'im routes absent while disabled')
+check(commands.has('git-cred') && commands.has('chiron-media') && commands.has('chiron'), 'commands mounted for enabled features')
+
+/* ------------------------------------------------------------- 2. toggling */
+
+status = (await call(FEATURES, { method: 'POST', body: { id: 'im', enabled: true } })).body
+check(status.features.im.mounted === true, 'toggling im on mounts it')
+check(routes.has(IM_CONNECTIONS), 'im route appears after enabling')
+check(listeners.has('/chiron-im/inbound'), 'public inbound listener appears after enabling')
+
+status = (await call(FEATURES, { method: 'POST', body: { id: 'media', enabled: false } })).body
+check(status.features.media.mounted === false, 'toggling media off unmounts it')
+check(!routes.has(TREE), 'media route disappears after disabling')
+check(!commands.has('chiron-media'), 'media command disappears after disabling')
+
+status = (await call(FEATURES, { method: 'POST', body: { id: 'media', enabled: true } })).body
+check(status.features.media.mounted === true && routes.has(TREE), 'media can be re-enabled')
+
+const persisted = JSON.parse(await fs.readFile(path.join(home, 'dsh-chiron', 'settings.json'), 'utf8'))
+check(persisted.features.im === true && persisted.features.media === true, 'toggle state persists to settings.json')
+
+check((await call(FEATURES, { method: 'POST', body: { id: 'nope', enabled: true } })).status === 400, 'unknown feature rejected')
+check((await call(FEATURES, { method: 'POST', body: { id: 'im', enabled: 'yes' } })).status === 400, 'non-boolean toggle rejected')
+
+/* --------------------------------------------------------- 3. credentials */
+
+let result = await call(CREDS)
+check(result.body.entries.length === 0, 'credentials list starts empty')
+check((await call(CREDS, { method: 'POST', body: { action: 'create', host: 'https://x/y.git' } })).status === 400, 'rejects host with scheme')
+result = await call(CREDS, { method: 'POST', body: { action: 'create', host: 'github.com', kind: 'https-token', label: 'work' } })
+const credentialId = result.body.entry.id
+check(result.status === 200 && result.body.entry.host === 'github.com', 'credential created')
+result = await call(CREDS, { method: 'POST', body: { action: 'secret', id: credentialId, secret: 'ghp_selftest' } })
+check(/^[0-9a-f]{16}$/.test(result.body.fingerprint), 'secret stored with fingerprint')
+const listed = (await call(CREDS)).body
+check(listed.entries[0].hasSecret === true, 'list reports configured secret')
+check(!JSON.stringify(listed).includes('ghp_selftest'), 'list payload never contains the secret')
+const credentialFile = await fs.readFile(path.join(home, 'dsh-chiron', 'credentials', 'entries.json'), 'utf8')
+check(!credentialFile.includes('ghp_selftest'), 'credential metadata file contains no secret')
+
+/* ---------------------------------------------------------------- 4. media */
+
+result = await call(UPLOAD, { method: 'POST', body: { name: 'note.txt', mime: 'text/plain', data: Buffer.from('hello chiron').toString('base64') } })
+check(result.status === 200 && result.body.deduplicated === false, 'media upload stores a new blob')
+const itemId = result.body.item.id
+const dedupId = result.body.item?.dedupId
+
+result = await call(UPLOAD, { method: 'POST', body: { name: 'note-copy.txt', mime: 'text/plain', data: Buffer.from('hello chiron').toString('base64') } })
+check(result.body.deduplicated === true, 'identical content is deduplicated')
+
+result = await call(DOWNLOAD + `?id=${itemId}`)
+check(result.status === 200 && Buffer.from(result.body.data, 'base64').toString('utf8') === 'hello chiron', 'download decrypts to the original bytes')
+
+const tree = (await call(TREE)).body
+check(tree.items.length === 2 && tree.usage.blobs === 1, 'tree counts two items over one blob')
+
+const blobsDir = path.join(home, 'dsh-chiron', 'media', 'blobs')
+const blobFiles = []
+for (const entry of await fs.readdir(blobsDir, { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue
+  for (const file of await fs.readdir(path.join(blobsDir, entry.name))) blobFiles.push(path.join(blobsDir, entry.name, file))
+}
+check(blobFiles.length === 1, 'exactly one blob file on disk')
+const raw = await fs.readFile(blobFiles[0])
+check(!raw.includes(Buffer.from('hello chiron')), 'blob is not plaintext on disk')
+
+result = await call('/api/chiron/media/folder', { method: 'POST', body: { action: 'create', name: 'docs' } })
+check(result.status === 200 && result.body.folder.parentId === 'root', 'folder created at root')
+check((await call('/api/chiron/media/folder', { method: 'POST', body: { action: 'create', name: 'docs' } })).status === 409, 'duplicate folder name rejected')
+
+result = await call('/api/chiron/media/delete', { method: 'POST', body: { id: (await call(TREE)).body.items.find((item) => item.name === 'note-copy.txt').id } })
+check(result.body.blobRemoved === false, 'deleting one copy keeps the shared blob')
+result = await call('/api/chiron/media/delete', { method: 'POST', body: { id: itemId } })
+check(result.body.blobRemoved === true, 'deleting the last reference removes the blob')
+check((await call(DOWNLOAD + `?id=${itemId}`)).status === 404, 'download of a deleted item is rejected')
+
+/* ------------------------------------------------------------------- 5. im */
+
+result = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'create', platform: 'generic', label: 'test', url: 'https://example.invalid/hook' } })
+const connection = result.body.connection
+check(result.status === 200 && connection.inboundToken.length >= 16, 'im connection created with inbound token')
+check(!('secret' in connection), 'connection view never returns the secret')
+
+const listener = listeners.get('/chiron-im/inbound')
+const inbound = async (token, payload) => {
+  const req = Readable(payload)
+  req.method = 'POST'
+  req.url = `/chiron-im/inbound?token=${token}`
+  req.headers = {}
+  const response = captureResponse()
+  await listener.handler(req, response.res)
+  return response.result()
+}
+check(Boolean(listener), 'inbound listener registered')
+result = await inbound('wrong-token', { text: 'nope' })
+check(result.status === 403, 'inbound rejects a wrong token')
+result = await inbound(connection.inboundToken, { text: 'hello from im' })
+check(result.status === 200 && result.body.ok === true, 'inbound accepts the right token')
+const inbox = (await call(INBOX)).body
+check(inbox.messages.length === 1 && inbox.messages[0].text === 'hello from im', 'inbound message lands in the inbox')
+check((await call(INBOX, { method: 'POST', body: { action: 'clear' } })).status === 200, 'inbox can be cleared')
+check((await call(INBOX)).body.messages.length === 0, 'inbox is empty after clearing')
+
+/* --------------------------------------------------------------- 6. cleanup */
+
+check((await call(FEATURES, { method: 'POST', body: { id: 'credentials', enabled: false } })).body.features.credentials.mounted === false, 'credentials can be turned off')
+check(!routes.has(CREDS), 'credentials route gone after disabling')
+
+await fs.rm(home, { recursive: true, force: true })
+console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
+if (failures > 0) process.exitCode = 1
+
+/* ------------------------------------------------------------- tiny helpers */
+
+function Readable(payload) {
+  return NodeReadable.from([Buffer.from(JSON.stringify(payload))])
+}
+
+function captureResponse() {
+  const chunks = []
+  const res = {
+    statusCode: 200,
+    writeHead(status) {
+      this.statusCode = status
+      return this
+    },
+    write(chunk) {
+      if (chunk) chunks.push(Buffer.from(chunk))
+      return true
+    },
+    end(chunk) {
+      if (chunk) chunks.push(Buffer.from(chunk))
+    },
+  }
+  return {
+    res,
+    result() {
+      const text = Buffer.concat(chunks).toString('utf8')
+      return { status: res.statusCode, body: text ? JSON.parse(text) : undefined }
+    },
+  }
+}

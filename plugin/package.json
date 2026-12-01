@@ -1,0 +1,30 @@
+{
+  "name": "dsh-chiron",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Chiron features for DeepSeek Harness: independently toggleable Git credentials, encrypted media library, and IM webhook bridge.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "host",
+    "locale",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-settings"]
+    }
+  }
+}

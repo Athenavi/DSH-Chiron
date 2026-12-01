@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Chiron",
+    "description": "三个可独立启停的子功能：Git 凭据、加密媒体库、IM webhook 桥。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,190 @@
+/**
+ * dsh-chiron — Host half.
+ *
+ * One bundle, three independently toggleable features. Toggling is live: the
+ * control route disposes a feature's routes, commands and listeners and mounts
+ * them again without restarting the Host. The enabled set persists in
+ * `<DSH_HOME>/dsh-chiron/settings.json`, not in the profile patch, so a user can
+ * flip features from the Settings page and keep the profile file untouched.
+ *
+ * Constraints measured on this installation:
+ *   profile-linked bundles cannot import `@deepseek-ai/*`, so this bundle uses
+ *   only `ctx.get(service)` and plain strings; the Client channel is
+ *   `ctx.connection.fetch.register` with paths under `/api`, which the
+ *   connection layer authenticates before dispatch.
+ */
+
+import path from 'node:path'
+
+import { homeDir, readJson, writeJson } from './host/store.js'
+import { API_BASE, json, readJson as readBody, fail } from './host/http.js'
+import { createCredentialsFeature } from './host/features/credentials.js'
+import { createMediaFeature } from './host/features/media.js'
+import { createImFeature } from './host/features/im.js'
+
+export const name = 'chiron'
+export const inject = ['connection', 'commands', 'credentials', 'webServer']
+
+const FEATURES = {
+  credentials: { label: 'Git 凭据', create: createCredentialsFeature },
+  media: { label: '媒体库', create: createMediaFeature },
+  im: { label: 'IM 机器人', create: createImFeature },
+}
+
+const DEFAULTS = { version: 1, features: { credentials: true, media: true, im: false } }
+
+const settingsFile = () => path.join(homeDir(), 'settings.json')
+
+function normalizeSettings(raw) {
+  const features = {}
+  for (const id of Object.keys(FEATURES)) {
+    const value = raw?.features?.[id]
+    features[id] = typeof value === 'boolean' ? value : DEFAULTS.features[id]
+  }
+  return { version: 1, features }
+}
+
+function safeDispose(dispose) {
+  try {
+    const result = typeof dispose === 'function' ? dispose() : undefined
+    if (result && typeof result.catch === 'function') result.catch(() => {})
+  } catch {
+    /* disposal must never throw */
+  }
+}
+
+export function apply(ctx) {
+  const state = {
+    settings: normalizeSettings(undefined),
+    mounted: new Map(),
+    errors: {},
+    ready: false,
+  }
+
+  const mount = (id) => {
+    if (state.mounted.has(id)) return
+    const definition = FEATURES[id]
+    if (!definition) return
+    const feature = definition.create(ctx)
+    const disposers = []
+    try {
+      for (const route of feature.routes ?? []) {
+        disposers.push(ctx.connection.fetch.register(route))
+      }
+      for (const command of feature.commands ?? []) {
+        disposers.push(ctx.commands.register(command))
+      }
+      if (feature.listener) {
+        disposers.push(
+          ctx.webServer.register({
+            kind: 'exact',
+            path: feature.listener.path,
+            handler: feature.listener.handler,
+          }),
+        )
+      }
+      state.mounted.set(id, disposers)
+      delete state.errors[id]
+    } catch (error) {
+      for (const dispose of disposers.splice(0)) safeDispose(dispose)
+      state.errors[id] = String(error?.message ?? error)
+      console.error(`[dsh-chiron] feature ${id} failed to mount: ${state.errors[id]}`)
+    }
+  }
+
+  const unmount = (id) => {
+    const disposers = state.mounted.get(id)
+    if (!disposers) return
+    for (const dispose of disposers.splice(0)) safeDispose(dispose)
+    state.mounted.delete(id)
+  }
+
+  const reconcile = () => {
+    for (const id of Object.keys(FEATURES)) {
+      if (state.settings.features[id]) mount(id)
+      else unmount(id)
+    }
+  }
+
+  const status = () => ({
+    ready: state.ready,
+    features: Object.fromEntries(
+      Object.entries(FEATURES).map(([id, definition]) => [
+        id,
+        {
+          label: definition.label,
+          enabled: Boolean(state.settings.features[id]),
+          mounted: state.mounted.has(id),
+          error: state.errors[id] ?? null,
+        },
+      ]),
+    ),
+  })
+
+  const controlRoutes = [
+    {
+      path: `${API_BASE}/features`,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        if (request.method === 'GET') return json(status())
+        const body = await readBody(request)
+        const id = String(body?.id ?? '')
+        if (!FEATURES[id]) return fail('unknown feature')
+        if (typeof body?.enabled !== 'boolean') return fail('enabled must be a boolean')
+        state.settings.features[id] = body.enabled
+        await writeJson(settingsFile(), state.settings)
+        reconcile()
+        return json(status())
+      },
+    },
+    {
+      path: `${API_BASE}/status`,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => json(status()),
+    },
+  ]
+
+  for (const route of controlRoutes) {
+    try {
+      ctx.connection.fetch.register(route)
+    } catch (error) {
+      console.error(`[dsh-chiron] control route ${route.path} failed: ${error?.message ?? error}`)
+    }
+  }
+
+  ctx.commands.register({
+    name: 'chiron',
+    description: 'Show dsh-chiron feature state.',
+    handler: async () => {
+      const snapshot = status()
+      const lines = Object.entries(snapshot.features).map(([id, info]) => {
+        const mounted = info.mounted ? '' : ' (not mounted)'
+        const problem = info.error ? ` — ${info.error}` : ''
+        return `${info.label} (${id}): ${info.enabled ? 'on' : 'off'}${mounted}${problem}`
+      })
+      return { kind: 'success', text: lines.join('\n') }
+    },
+  })
+
+  void (async () => {
+    try {
+      state.settings = normalizeSettings(await readJson(settingsFile(), undefined))
+    } catch {
+      state.settings = normalizeSettings(undefined)
+    }
+    state.ready = true
+    reconcile()
+    await writeJson(path.join(homeDir(), 'state.json'), {
+      at: new Date().toISOString(),
+      mounted: [...state.mounted.keys()],
+      errors: state.errors,
+      features: state.settings.features,
+    })
+  })()
+
+  ctx.effect(() => () => {
+    for (const id of [...state.mounted.keys()]) unmount(id)
+  })
+}
