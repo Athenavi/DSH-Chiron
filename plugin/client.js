@@ -290,7 +290,29 @@ window.__ModuleLoader__.load({
       if (!sessionId || !right || typeof right.openResource !== 'function') {
         throw new Error('当前没有屏上会话，原生预览不可用')
       }
-      const extracted = await api('/media/extract', { id: item.id })
+      const extracted = await api('/media/extract', { id: item.id, sessionId })
+
+      // The preview resolves the address against the session workspace, so verify
+      // the copy is readable through that same path before opening a broken tab.
+      // Only a "missing" verdict blocks the open; another failure mode (unknown
+      // call shape, transient abort) must not hide a working preview.
+      try {
+        const remote = svc('remote')
+        if (remote?.workspaceFiles?.stat) {
+          await remote.workspaceFiles.stat(sessionId, extracted.relPath, AbortSignal.timeout(5000))
+        }
+      } catch (cause) {
+        const message = String(cause?.message ?? cause)
+        if (/not found|enoent|missing|404|不存在/i.test(message)) {
+          throw new Error(`预览副本不可读：${message}（写入根：${extracted.root}）`)
+        }
+        try {
+          console.warn('[dsh-chiron] preview verification skipped:', message)
+        } catch {
+          /* ignore */
+        }
+      }
+
       right.openResource(workspaceAddress(sessionId, extracted.relPath))
     }
 

@@ -201,6 +201,22 @@ export function apply(ctx) {
     reconcile()
     const diag = { at: new Date().toISOString(), mounted: [...state.mounted.keys()], errors: state.errors }
     try {
+      const workingDirectory = ctx.get('workingDirectory')
+      diag.defaultDirectory = workingDirectory?.defaultDirectory ?? null
+      const agents = ctx.get('agents')
+      if (agents && typeof agents.list === 'function' && workingDirectory?.get) {
+        diag.sessions = agents.list().slice(0, 10).map((agent) => {
+          try {
+            return { id: agent.id ?? agent.session?.id ?? '?', dir: workingDirectory.get(agent.session) }
+          } catch (error) {
+            return { id: '?', dir: `error: ${error?.message ?? error}` }
+          }
+        })
+      }
+    } catch (error) {
+      diag.defaultDirectory = `error: ${error?.message ?? error}`
+    }
+    try {
       const tools = ctx.get('tools')
       if (tools && typeof tools.schemas === 'function') {
         diag.toolSchemas = (tools.schemas() ?? []).map((schema) => schema.name ?? schema.id ?? '?')

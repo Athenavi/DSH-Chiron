@@ -9,7 +9,7 @@
  * Two read paths exist because the Harness can only render files that live in a
  * session workspace:
  *   - `download` returns base64 for the plugin's own UI;
- *   - `extract` writes a decrypted copy under `<cwd>/.dsh-media-preview/` and
+ *   - `extract` writes a decrypted copy under `<cwd>/chiron-media-preview/` and
  *     returns the workspace-relative path, so the native document preview
  *     (`ctx.sidebarRight.openResource`) can render it with image/pdf/office
  *     support. The caller deletes the copy when the tab closes.
@@ -196,17 +196,36 @@ async function download(id) {
 }
 
 /**
- * Decrypts one item into `<workspace>/.dsh-media-preview/<item>-<name>` so the
- * native preview can open it as a workspace file. Returns the relative path.
+ * Decrypts one item into `<session cwd>/chiron-media-preview/<item>-<name>` so the
+ * native preview can open it as a workspace file, and returns the relative path.
+ *
+ * The root must be the **session's** effective directory: the preview resolves
+ * `dsh-resource://file/session/<sid>/<path>` against it, so writing anywhere else
+ * produces "file does not exist" even though the copy is on disk.
  */
 async function extract(ctx, body) {
   const id = String(body?.id ?? '')
+  const sessionId = String(body?.sessionId ?? '')
   const meta = await readMeta()
   const item = meta.items.find((entry) => entry.id === id)
   if (!item) return fail('unknown media item', 404)
 
   const workingDirectory = ctx.get('workingDirectory')
-  const root = workingDirectory?.defaultDirectory
+  const agents = ctx.get('agents')
+  let root
+  let rootSource = 'default'
+  if (sessionId && agents && typeof agents.get === 'function' && workingDirectory?.get) {
+    try {
+      const agent = agents.get(sessionId)
+      if (agent?.session) {
+        root = workingDirectory.get(agent.session)
+        rootSource = 'session'
+      }
+    } catch {
+      /* fall through to the default directory */
+    }
+  }
+  if (!root) root = workingDirectory?.defaultDirectory
   if (!root) return fail('no working directory is available for the preview copy', 409)
 
   const vault = await keys()
@@ -223,13 +242,15 @@ async function extract(ctx, body) {
     return fail('blob failed authentication', 422)
   }
 
-  const directory = path.join(root, '.dsh-media-preview')
+  const directory = path.join(root, 'chiron-media-preview')
   await ensureDir(directory)
   const safeName = item.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || 'file'
   const fileName = `${item.id}-${safeName}`
   await fs.writeFile(path.join(directory, fileName), plaintext)
   return json({
-    relPath: `.dsh-media-preview/${fileName}`,
+    relPath: `chiron-media-preview/${fileName}`,
+    root,
+    rootSource,
     absolutePath: path.join(directory, fileName),
     name: item.name,
     mime: item.mime,
