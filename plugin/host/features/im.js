@@ -56,6 +56,7 @@ function publicView(connection) {
     hasSecret: Boolean(connection.secret) || connection.platform === 'qq',
     appId: connection.appId ?? null,
     sessionId: connection.sessionId ?? null,
+    chats: connection.chats ?? {},
     sandbox: Boolean(connection.sandbox),
     inboundToken: connection.inboundToken,
     autoReply: Boolean(connection.autoReply),
@@ -190,6 +191,114 @@ async function deleteConnection(ctx, body) {
   return json({ ok: true })
 }
 
+/* ------------------------------------------------- bind codes / limits / dedupe */
+
+/** code → { connectionId, sessionId, expiresAt, usedAt } */
+const bindCodes = new Map()
+/** dedupe key → first-seen timestamp */
+const seenEvents = new Map()
+/** rate key → timestamps */
+const rateWindows = new Map()
+
+const CODE_TTL_MS = 10 * 60 * 1000
+const DEDUPE_TTL_MS = 5 * 60 * 1000
+const RATE_LIMITS = [
+  { windowMs: 60 * 1000, max: 20 },
+  { windowMs: 60 * 60 * 1000, max: 300 },
+]
+
+function pruneExpired(now = Date.now()) {
+  for (const [code, entry] of bindCodes) {
+    if (entry.expiresAt <= now) bindCodes.delete(code)
+  }
+  for (const [key, at] of seenEvents) {
+    if (now - at > DEDUPE_TTL_MS) seenEvents.delete(key)
+  }
+}
+
+function issueBindCode(connectionId, sessionId) {
+  pruneExpired()
+  const code = String(Math.floor(100000 + Math.random() * 900000))
+  bindCodes.set(code, { connectionId, sessionId, expiresAt: Date.now() + CODE_TTL_MS, usedAt: null })
+  return { code, expiresAt: new Date(Date.now() + CODE_TTL_MS).toISOString() }
+}
+
+/** true when the event was already processed (duplicate delivery). */
+function isDuplicate(key) {
+  if (!key) return false
+  pruneExpired()
+  if (seenEvents.has(key)) return true
+  seenEvents.set(key, Date.now())
+  return false
+}
+
+/** true when the caller is still inside its allowance. */
+function withinRate(key) {
+  if (!key) return true
+  const now = Date.now()
+  const recent = (rateWindows.get(key) ?? []).filter((at) => now - at < 60 * 60 * 1000)
+  for (const limit of RATE_LIMITS) {
+    const hits = recent.filter((at) => now - at < limit.windowMs).length
+    if (hits >= limit.max) {
+      rateWindows.set(key, recent)
+      return false
+    }
+  }
+  recent.push(now)
+  rateWindows.set(key, recent)
+  return true
+}
+
+async function connectionsHave(id) {
+  const connections = await readConnections()
+  return connections.some((entry) => entry.id === id)
+}
+
+function chatBindingOf(connection, chatId) {
+  const chats = connection?.chats ?? {}
+  const bound = chatId ? chats[chatId]?.sessionId : null
+  return bound ?? connection?.sessionId ?? null
+}
+
+async function bindChat(connectionId, chatId, sessionId) {
+  const connections = await readConnections()
+  const index = connections.findIndex((entry) => entry.id === connectionId)
+  if (index < 0) return false
+  const chats = { ...(connections[index].chats ?? {}) }
+  if (sessionId) chats[chatId] = { sessionId, boundAt: new Date().toISOString() }
+  else delete chats[chatId]
+  connections[index] = { ...connections[index], chats }
+  await writeConnections(connections)
+  return true
+}
+
+/**
+ * Handles `/bind <code>` and `/unbind` before anything reaches the agent.
+ * Returns a reply string when the message was a command, otherwise undefined.
+ */
+async function handleInboundCommand(ctx, connection, chatId, text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed.startsWith('/')) return undefined
+  if (trimmed === '/unbind') {
+    await bindChat(connection.id, chatId, null)
+    return '已解除本会话绑定'
+  }
+  const match = /^\/bind(?:\s+(\d{6}))?$/.exec(trimmed)
+  if (!match) return undefined
+  const code = match[1]
+  if (!code) return '用法：/bind 123456（绑定码在 DSH 界面里生成）'
+  pruneExpired()
+  const entry = bindCodes.get(code)
+  if (!entry || entry.connectionId !== connection.id) return '绑定码无效或已过期'
+  if (!ctx.get('agents')?.get?.(entry.sessionId)) return '绑定的会话已经结束，请重新生成绑定码'
+  // Single owner: the first chat to redeem a code wins and the code is burnt.
+  if (entry.usedAt) return '绑定码已被使用'
+  entry.usedAt = new Date().toISOString()
+  bindCodes.delete(code)
+  await bindChat(connection.id, chatId, entry.sessionId)
+  return `已绑定会话 ${String(entry.sessionId).slice(0, 8)}，现在可以直接对话了`
+}
+
 /* ------------------------------------------------------------- agent bridge */
 
 /** Last assistant text per session, refreshed from the assistant/message event. */
@@ -250,8 +359,8 @@ async function replyToConnection(connection, inbound, text) {
  * Two-way conversation: queue the inbound text into the bound session, wait for
  * the agent to go idle, then send the last assistant message back to the chat.
  */
-async function deliverToAgent(ctx, connection, inbound) {
-  const sessionId = connection.sessionId
+async function deliverToAgent(ctx, connection, inbound, explicitSession) {
+  const sessionId = explicitSession ?? chatBindingOf(connection, inbound?.chatId)
   if (!sessionId) return { ok: false, reason: 'connection has no bound session' }
   const agents = ctx.get('agents')
   const agent = agents?.get?.(sessionId)
@@ -313,8 +422,27 @@ async function handleQqInbound(ctx, connection, inbound) {
     at: new Date().toISOString(),
   })
   await writeInbox(messages)
-  if (connection.sessionId) {
-    void enqueueDelivery(connection, () => deliverToAgent(ctx, connection, inbound))
+  if (isDuplicate(`qq:${connection.id}:${inbound.messageId}`)) return
+  if (!withinRate(`qq:${connection.id}:${inbound.chatId}`)) {
+    try {
+      await entry?.client.reply(inbound, '消息过于频繁，请稍后再试')
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  const command = await handleInboundCommand(ctx, connection, inbound.chatId, inbound.text)
+  if (command) {
+    try {
+      await entry?.client.reply(inbound, command)
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  const boundSession = chatBindingOf(connection, inbound.chatId)
+  if (boundSession) {
+    void enqueueDelivery(connection, () => deliverToAgent(ctx, connection, inbound, boundSession))
     return
   }
   if (connection.autoReply && entry) {
@@ -377,24 +505,37 @@ async function receiveInbound(ctx, token, payload) {
     JSON.stringify(payload ?? {}).slice(0, 4000)
 
   const messages = await readInbox()
+  const chatId = String(payload?.chatId ?? payload?.chat_id ?? payload?.sender ?? 'webhook')
   const message = {
     id: ids.next('msg-'),
     connectionId: connection.id,
     platform: connection.platform,
     direction: 'in',
     text: text.slice(0, 4000),
+    chatId,
     at: new Date().toISOString(),
   }
   messages.push(message)
   await writeInbox(messages)
 
-  if (connection.sessionId) {
+  const eventKey = payload?.eventId ?? payload?.event_id ?? payload?.event?.id
+  if (isDuplicate(eventKey ? `hook:${connection.id}:${eventKey}` : null)) {
+    return json({ ok: true, duplicate: true, messageId: message.id })
+  }
+  if (!withinRate(`hook:${connection.id}:${chatId}`)) {
+    return fail('too many inbound messages, slow down', 429)
+  }
+  const command = await handleInboundCommand(ctx, connection, chatId, text)
+  if (command) return json({ ok: true, messageId: message.id, command })
+
+  const boundSession = chatBindingOf(connection, chatId)
+  if (boundSession) {
     void enqueueDelivery(connection, () => deliverToAgent(ctx, connection, {
       text: message.text,
-      chatId: message.chatId ?? connection.label,
+      chatId,
       senderId: 'webhook',
       messageId: message.id,
-    }))
+    }, boundSession))
     return json({ ok: true, messageId: message.id, bridged: true })
   }
   if (connection.autoReply) {
@@ -490,6 +631,14 @@ export function createImFeature(ctx) {
             connections[index] = { ...connections[index], sessionId: target || null }
             await writeConnections(connections)
             return json({ connection: publicView(connections[index]) })
+          }
+          if (action === 'bind-code') {
+            const target = String(body?.sessionId ?? '')
+            if (!target) return fail('sessionId is required')
+            if (!ctx.get('agents')?.get?.(target)) return fail('session is not running', 409)
+            if (!connectionsHave(String(body?.id ?? ''))) return fail('unknown connection', 404)
+            const issued = issueBindCode(String(body?.id ?? ''), target)
+            return json({ ...issued, hint: 'send /bind <code> in the chat to bind it' })
           }
           if (action === 'send') return send(body)
           return fail(`unknown action: ${action}`)

@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.7.0'
+    const REVISION = '2.8.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -1818,6 +1818,7 @@ window.__ModuleLoader__.load({
     function ImView({ toast }) {
       const [connections, setConnections] = useState([])
       const [sessions, setSessions] = useState([])
+      const [bindCode, setBindCode] = useState(null)
       const [messages, setMessages] = useState([])
       const [loading, setLoading] = useState(true)
       const [draft, setDraft] = useState({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
@@ -1902,6 +1903,31 @@ window.__ModuleLoader__.load({
                       ),
                     ),
                     h('span', { style: s.spacer }),
+                    h(
+                      Button,
+                      {
+                        style: { height: 24, padding: '0 8px', fontSize: 11 },
+                        title: '生成 10 分钟有效的一次性绑定码，在聊天里发 /bind 123456 即可绑定',
+                        onClick: async () => {
+                          if (!connection.sessionId) {
+                            toast('先在左侧下拉里选择一个会话，再生成绑定码')
+                            return
+                          }
+                          try {
+                            const issued = await api('/im/connections', {
+                              action: 'bind-code',
+                              id: connection.id,
+                              sessionId: connection.sessionId,
+                            })
+                            setBindCode({ id: connection.id, code: issued.code })
+                            toast(`绑定码 ${issued.code}（10 分钟内有效）`)
+                          } catch (cause) {
+                            toast(cause.message)
+                          }
+                        },
+                      },
+                      bindCode?.id === connection.id ? bindCode.code : '绑定码',
+                    ),
                     h(
                       Button,
                       {

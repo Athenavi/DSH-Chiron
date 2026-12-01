@@ -101,7 +101,10 @@
 | 连接管理 | ✅ 平台 qq（appId + appSecret + sandbox）；AppSecret 存凭据库，connections.json 不含密钥 |
 | 入站落库 | ✅ 进收件箱（含 chatId / senderId），可选自动回执 |
 | 回环测试 | ✅ scripts/qq-selftest.mjs（22 项，无网络无凭据） |
-| 待做 | ⏳ 真机联调（需 AppID/AppSecret）；⏳ 入站驱动 Agent 的 /bind 门控与限流；⏳ inline keyboard 审批 |
+| 双向对话 | ✅ 连接/按会话绑定到运行中的会话，ollowup() + whenIdle() + 回发 |
+| 绑定码 | ✅ /bind 123456 一次性码（10 分钟、单属主、用后即焚）、/unbind |
+| 限流与去重 | ✅ 每会话 20 次/分、300 次/时；event_id 5 分钟去重 |
+| 待做 | ⏳ 真机联调（需 AppID/AppSecret）；⏳ inline keyboard 审批；⏳ 微信 iLink |
 
 ## 7. 需要拍板
 

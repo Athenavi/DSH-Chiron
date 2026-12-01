@@ -390,6 +390,43 @@ check(String(reply?.body ?? '').includes('来自 Agent 的回复'), 'reply body 
 
 globalThis.fetch = originalFetch
 
+/* ------------------------------------- 5d. bind codes, dedupe and rate limits */
+
+const codeResult = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 's1' } })
+check(/^\d{6}$/.test(codeResult.body.code ?? ''), 'bind code issued as six digits')
+check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 'dead' } })).status === 409, 'bind code refused for a dead session')
+
+const badCode = await inbound(bridgeToken, { text: '/bind 000000', chatId: 'chat-a' })
+check(/无效|过期/.test(badCode.body.command ?? ''), 'wrong bind code is rejected')
+
+const goodCode = await inbound(bridgeToken, { text: `/bind ${codeResult.body.code}`, chatId: 'chat-a' })
+check(/已绑定/.test(goodCode.body.command ?? ''), 'correct bind code binds the chat')
+check((await inbound(bridgeToken, { text: `/bind ${codeResult.body.code}`, chatId: 'chat-b' })).body.command?.includes('无效'), 'a burnt code cannot bind a second chat')
+
+const bridgeToken2 = bridgeToken
+const beforeChatMessage = ctx.agentCalls.length
+const chatMessage = await inbound(bridgeToken2, { text: '绑定后的消息', chatId: 'chat-a' })
+check(chatMessage.body.bridged === true, 'a bound chat is bridged without a connection-level session')
+await new Promise((resolve) => setTimeout(resolve, 60))
+check(ctx.agentCalls.length === beforeChatMessage + 1, 'the bound chat reached the agent')
+
+const duplicate = await inbound(bridgeToken2, { text: '重复事件', chatId: 'chat-a', eventId: 'evt-1' })
+const duplicateAgain = await inbound(bridgeToken2, { text: '重复事件', chatId: 'chat-a', eventId: 'evt-1' })
+check(duplicate.body.bridged === true && duplicateAgain.body.duplicate === true, 'the same event id is processed once')
+
+let limited = false
+for (let index = 0; index < 30; index += 1) {
+  const attempt = await inbound(bridgeToken2, { text: `spam ${index}`, chatId: 'chat-flood' })
+  if (attempt.status === 429) {
+    limited = true
+    break
+  }
+}
+check(limited, 'a chat flooding the webhook is rate limited')
+
+const unboundText = await inbound(bridgeToken2, { text: '/unbind', chatId: 'chat-a' })
+check(/解除/.test(unboundText.body.command ?? ''), '/unbind clears the chat binding')
+
 /* ------------------------------------------------------------- 5b. qq bot */
 
 check(
