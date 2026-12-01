@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '1.1.0'
+    const REVISION = '1.2.0'
 
     /* ------------------------------------------------------------ open state */
 
@@ -360,6 +360,34 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** Loads one item for inline preview: images as a data URL, text decoded, others metadata only. */
+    async function loadPreview(item) {
+      const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+      const mime = item.mime || 'application/octet-stream'
+      if (mime.startsWith('image/')) {
+        return { kind: 'image', name: item.name, mime, src: `data:${mime};base64,${body.data}` }
+      }
+      if (mime.startsWith('text/') || /json|xml|javascript|markdown|csv/.test(mime)) {
+        const text = new TextDecoder().decode(
+          Uint8Array.from(atob(body.data), (character) => character.charCodeAt(0)),
+        )
+        return { kind: 'text', name: item.name, mime, text: text.slice(0, 20000) }
+      }
+      return { kind: 'other', name: item.name, mime, size: item.size }
+    }
+
+    function saveTextToLibrary(text, name) {
+      const bytes = new TextEncoder().encode(text)
+      let binary = ''
+      for (const byte of bytes) binary += String.fromCharCode(byte)
+      return api('/media/upload', {
+        name,
+        mime: 'text/markdown',
+        folderId: 'root',
+        data: btoa(binary),
+      })
+    }
+
     function MediaPanel() {
       const [tree, setTree] = useState({ folders: [], items: [], usage: { items: 0, bytes: 0, blobs: 0 } })
       const [error, setError] = useState('')
@@ -367,6 +395,8 @@ window.__ModuleLoader__.load({
       const [folderId, setFolderId] = useState('root')
       const [busy, setBusy] = useState(false)
       const [note, setNote] = useState('')
+      const [preview, setPreview] = useState(null)
+      const [previewError, setPreviewError] = useState('')
 
       const reload = useCallback(async () => {
         try {
@@ -499,6 +529,22 @@ window.__ModuleLoader__.load({
                     h(
                       'td',
                       { style: { ...css.td, whiteSpace: 'nowrap' } },
+                      h(
+                        'button',
+                        {
+                          style: css.button,
+                          onClick: async () => {
+                            setPreviewError('')
+                            try {
+                              setPreview(await loadPreview(item))
+                            } catch (cause) {
+                              setPreviewError(cause.message)
+                            }
+                          },
+                        },
+                        '预览',
+                      ),
+                      h('span', { style: { width: 6, display: 'inline-block' } }),
                       h('button', { style: css.button, onClick: () => downloadItem(item) }, '下载'),
                       h('span', { style: { width: 6, display: 'inline-block' } }),
                       h(
@@ -523,6 +569,51 @@ window.__ModuleLoader__.load({
               ),
             )
           : h('p', { style: { ...css.hint, marginTop: 10 } }, '库里还没有文件。'),
+        previewError ? h('p', { style: css.error }, previewError) : null,
+        preview
+          ? h(
+              'div',
+              {
+                style: {
+                  marginTop: 12,
+                  padding: 12,
+                  borderRadius: 8,
+                  border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
+                  background: 'var(--dsw-alias-bg-primary, #fff)',
+                },
+              },
+              h(
+                'div',
+                { style: { ...css.row, marginBottom: 8 } },
+                h('strong', { style: { fontSize: 13 } }, preview.name),
+                h('span', { style: css.hint }, preview.mime),
+                h('span', { style: { flex: '1 1 auto' } }),
+                h('button', { style: css.button, onClick: () => setPreview(null) }, '收起'),
+              ),
+              preview.kind === 'image'
+                ? h('img', {
+                    src: preview.src,
+                    alt: preview.name,
+                    style: { maxWidth: '100%', maxHeight: 360, display: 'block', borderRadius: 6 },
+                  })
+                : preview.kind === 'text'
+                  ? h(
+                      'pre',
+                      {
+                        style: {
+                          ...css.mono,
+                          margin: 0,
+                          maxHeight: 320,
+                          overflow: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                        },
+                      },
+                      preview.text,
+                    )
+                  : h('p', { style: css.hint }, `该类型不支持内联预览（${preview.mime}），请下载后查看。`),
+            )
+          : null,
       )
     }
 
@@ -743,6 +834,110 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ------------------------------------------------------- composer dock */
+
+    function ChironComposerDock() {
+      const [note, setNote] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+
+      const upload = async (files) => {
+        if (!files || files.length === 0) return
+        setBusy(true)
+        setError('')
+        try {
+          for (const file of files) {
+            const base64 = await new Promise((resolve, reject) => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
+              reader.onerror = () => reject(new Error('read failed'))
+              reader.readAsDataURL(file)
+            })
+            const result = await api('/media/upload', {
+              name: file.name,
+              mime: file.type,
+              folderId: 'root',
+              data: base64,
+            })
+            setNote(result.deduplicated ? `${file.name}：内容已存在，引用 +1` : `${file.name} 已加密入库`)
+          }
+        } catch (cause) {
+          setError(cause.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const saveSelection = async () => {
+        setError('')
+        const text = String(window.getSelection ? window.getSelection() : '').trim()
+        if (!text) {
+          setError('先在对话里选中一段文字，再点这里保存')
+          return
+        }
+        setBusy(true)
+        try {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          await saveTextToLibrary(text, `selection-${stamp}.md`)
+          setNote(`已保存 ${text.length} 字到媒体库`)
+        } catch (cause) {
+          setError(cause.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            padding: '4px 2px',
+            fontSize: 12,
+          },
+        },
+        h('span', { style: { opacity: 0.6 } }, 'Chiron'),
+        h(
+          'button',
+          { type: 'button', style: { ...css.button, padding: '3px 9px', fontSize: 12 }, onClick: () => setOpen(true) },
+          '媒体库',
+        ),
+        h(
+          'label',
+          {
+            style: {
+              ...css.button,
+              padding: '3px 9px',
+              fontSize: 12,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+            },
+          },
+          busy ? '上传中…' : '上传到媒体库',
+          h('input', {
+            type: 'file',
+            multiple: true,
+            style: { display: 'none' },
+            onChange: (event) => {
+              upload(event.target.files)
+              event.target.value = ''
+            },
+          }),
+        ),
+        h(
+          'button',
+          { type: 'button', style: { ...css.button, padding: '3px 9px', fontSize: 12 }, onClick: saveSelection },
+          '存选中文本',
+        ),
+        error ? h('span', { style: { color: 'var(--dsw-alias-danger-fill, #c0392b)' } }, error) : null,
+        !error && note ? h('span', { style: { opacity: 0.6 } }, note) : null,
+      )
+    }
+
     /* ------------------------------------------------------ panel + launcher */
 
     const TABS = [
@@ -952,6 +1147,7 @@ window.__ModuleLoader__.load({
         tryRegister('shell.overlay', { id: 'dsh-chiron-panel', order: 900 }, ChironOverlay)
         tryRegister('sidebar.footer.action', { id: 'dsh-chiron-launcher', order: 40, label: 'Chiron' }, ChironLauncher)
         tryRegister('settings.section', { id: 'dsh-chiron', order: 60, label: 'Chiron' }, ChironSettingsSection)
+        tryRegister('conversation.composer.dock', { id: 'dsh-chiron-media-dock', order: 50 }, ChironComposerDock)
 
         try {
           void fetch(`${API}/client-hello`, {

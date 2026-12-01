@@ -23,7 +23,7 @@ import { createMediaFeature } from './host/features/media.js'
 import { createImFeature } from './host/features/im.js'
 
 export const name = 'chiron'
-export const inject = ['connection', 'commands', 'credentials', 'webServer']
+export const inject = ['connection', 'commands', 'credentials', 'webServer', 'tools']
 
 const FEATURES = {
   credentials: { label: 'Git 凭据', create: createCredentialsFeature },
@@ -73,6 +73,9 @@ export function apply(ctx) {
       }
       for (const command of feature.commands ?? []) {
         disposers.push(ctx.commands.register(command))
+      }
+      for (const tool of feature.tools ?? []) {
+        disposers.push(ctx.tools.register(tool))
       }
       if (feature.listener) {
         disposers.push(
@@ -197,6 +200,14 @@ export function apply(ctx) {
     state.ready = true
     reconcile()
     const diag = { at: new Date().toISOString(), mounted: [...state.mounted.keys()], errors: state.errors }
+    try {
+      const tools = ctx.get('tools')
+      if (tools && typeof tools.schemas === 'function') {
+        diag.toolSchemas = (tools.schemas() ?? []).map((schema) => schema.name ?? schema.id ?? '?')
+      }
+    } catch (error) {
+      diag.toolSchemasError = String(error?.message ?? error)
+    }
     try {
       const modules = ctx.get('clientModules')
       if (modules) {

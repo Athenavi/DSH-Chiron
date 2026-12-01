@@ -32,6 +32,7 @@ const routes = new Map()
 const commands = new Map()
 const listeners = new Map()
 const records = new Map()
+const tools = new Map()
 
 const ctx = {
   connection: {
@@ -48,6 +49,15 @@ const ctx = {
     register(definition) {
       commands.set(definition.name, definition)
       return () => commands.delete(definition.name)
+    },
+  },
+  tools: {
+    register(definition) {
+      tools.set(definition.name, definition)
+      return () => tools.delete(definition.name)
+    },
+    schemas() {
+      return [...tools.keys()].map((name) => ({ name }))
     },
   },
   webServer: {
@@ -116,6 +126,10 @@ check(status.features.media.enabled === true && status.features.media.mounted ==
 check(status.features.im.enabled === false && status.features.im.mounted === false, 'im off by default')
 check(!routes.has(IM_CONNECTIONS), 'im routes absent while disabled')
 check(commands.has('git-cred') && commands.has('chiron-media') && commands.has('chiron'), 'commands mounted for enabled features')
+check(tools.has('git_push'), 'git_push tool registered while credentials are enabled')
+const pushTool = tools.get('git_push')
+check(Array.isArray(pushTool.parameters?.required) && pushTool.parameters.required.includes('cwd'), 'git_push requires cwd')
+check(typeof pushTool.output?.render === 'function', 'git_push declares an output renderer')
 
 /* ------------------------------------------------------------- 2. toggling */
 
@@ -153,6 +167,18 @@ check(listed.entries[0].hasSecret === true, 'list reports configured secret')
 check(!JSON.stringify(listed).includes('ghp_selftest'), 'list payload never contains the secret')
 const credentialFile = await fs.readFile(path.join(home, 'dsh-chiron', 'credentials', 'entries.json'), 'utf8')
 check(!credentialFile.includes('ghp_selftest'), 'credential metadata file contains no secret')
+
+/* ------------------------------------------------------- 3b. push guardrails */
+
+let pushResult = await call('/api/chiron/credentials/push', { method: 'POST', body: {} })
+check(pushResult.status === 400 && /cwd is required/.test(pushResult.body.message), 'push without cwd is refused')
+pushResult = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: 'relative/path' } })
+check(/absolute path/.test(pushResult.body.message), 'push with a relative path is refused')
+pushResult = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: path.join(home, 'missing-repo') } })
+check(/does not exist/.test(pushResult.body.message), 'push into a missing directory is refused')
+pushResult = await call('/api/chiron/credentials/push', { method: 'POST', body: { cwd: home, remote: 'https://evil.example/x.git' } })
+check(/configured remote name/.test(pushResult.body.message), 'push with a remote URL is refused')
+check(!JSON.stringify(pushResult.body).includes('ghp_selftest'), 'push refusal never echoes a secret')
 
 /* ---------------------------------------------------------------- 4. media */
 

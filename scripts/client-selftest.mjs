@@ -1,0 +1,135 @@
+/**
+ * Client-half self-test: loads plugin/client.js with a stub module loader, React,
+ * window and fetch, then checks that
+ *   - all three entry points register (overlay / sidebar footer / settings),
+ *   - the load beacon fires with the registered ids,
+ *   - the panel component tree can be constructed without throwing.
+ *
+ * Run: node scripts/client-selftest.mjs
+ */
+
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const clientFile = path.join(here, '..', 'plugin', 'client.js')
+
+let failures = 0
+const check = (condition, message) => {
+  console.log(`${condition ? 'ok  ' : 'FAIL'} ${message}`)
+  if (!condition) failures += 1
+}
+
+/* ------------------------------------------------------------- stub runtime */
+
+const vnode = (type, props) => ({ type, props })
+
+const ReactStub = {
+  createElement: (type, props, ...children) => vnode(type, { ...(props ?? {}), children }),
+  useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useEffect: () => {},
+  useCallback: (fn) => fn,
+  useMemo: (fn) => fn(),
+  useRef: (initial) => ({ current: initial }),
+  Fragment: 'Fragment',
+}
+
+const registered = []
+const injected = []
+const beacons = []
+
+globalThis.window = {
+  __ModuleLoader__: {
+    load(definition) {
+      globalThis.__chironModule = definition
+    },
+  },
+  addEventListener() {},
+  removeEventListener() {},
+  confirm: () => true,
+  navigator: { userAgent: 'node-selftest' },
+}
+
+Object.defineProperty(globalThis, 'navigator', {
+  value: { userAgent: 'node-selftest' },
+  configurable: true,
+  writable: true,
+})
+globalThis.location = { origin: 'http://localhost' }
+globalThis.document = { createElement: () => ({ click() {} }) }
+globalThis.URL.createObjectURL = () => 'blob:stub'
+globalThis.URL.revokeObjectURL = () => {}
+globalThis.fetch = async (url, init) => {
+  if (String(url).endsWith('/client-hello')) {
+    beacons.push({ url, body: JSON.parse(init.body) })
+    return { ok: true, status: 200, text: async () => '{"ok":true}' }
+  }
+  return { ok: true, status: 200, text: async () => '{}' }
+}
+
+const requireStub = (id) => {
+  if (id === 'react') return ReactStub
+  if (id === 'react-dom') return { createPortal: (node) => node }
+  throw new Error(`unexpected require: ${id}`)
+}
+
+/* ------------------------------------------------------------------- import */
+
+const moduleUrl = pathToFileURL(clientFile).href
+await import(`${moduleUrl}?t=${Date.now()}`)
+
+const definition = globalThis.__chironModule
+check(Boolean(definition), 'module registers itself with the loader')
+check(definition?.id === 'dsh-chiron', 'module id matches the package name')
+
+const factory = definition.factory(requireStub)
+check(typeof factory.apply === 'function', 'factory exposes apply')
+check(Array.isArray(factory.inject) && factory.inject.includes('slots'), 'factory injects the slots service')
+
+/* -------------------------------------------------------------------- apply */
+
+const ctx = {
+  slots: {
+    inject(slot, callback) {
+      injected.push(slot)
+      const disposer = callback()
+      return typeof disposer === 'function' ? disposer : () => {}
+    },
+    register(options, component) {
+      registered.push({ slot: options.name, id: options.id, component })
+      return () => {}
+    },
+  },
+}
+
+factory.apply(ctx)
+
+check(injected.length === 4, 'four slots injected')
+check(
+  ['shell.overlay', 'sidebar.footer.action', 'settings.section', 'conversation.composer.dock'].every((slot) =>
+    injected.includes(slot),
+  ),
+  'injects overlay, sidebar footer, settings section and composer dock',
+)
+check(registered.length === 4, 'four registrations created')
+check(registered.every((entry) => typeof entry.component === 'function'), 'each registration has a component')
+
+await new Promise((resolve) => setTimeout(resolve, 10))
+check(beacons.length === 1, 'load beacon sent once')
+check(beacons[0]?.body?.slots?.length === 4, 'beacon reports four registered slots')
+check(Array.isArray(beacons[0]?.body?.failures) && beacons[0].body.failures.length === 0, 'beacon reports no registration failures')
+
+/* -------------------------------------------------- component tree construction */
+
+const overlay = registered.find((entry) => entry.slot === 'shell.overlay')
+const launcher = registered.find((entry) => entry.slot === 'sidebar.footer.action')
+check(Boolean(overlay && launcher), 'overlay and launcher components found')
+
+const overlayTree = overlay.component({})
+check(overlayTree === null, 'overlay renders nothing while closed')
+
+const launcherTree = launcher.component({ wide: true })
+check(Boolean(launcherTree) && launcherTree.props?.title === 'Chiron', 'launcher renders a labelled button')
+
+console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
+if (failures > 0) process.exitCode = 1

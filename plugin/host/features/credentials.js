@@ -1,10 +1,15 @@
 /**
- * Feature: Git credentials.
+ * Feature: Git credentials + controlled push.
  *
  * Metadata (host, kind, label, bindings, fingerprint) lives in a JSON document;
  * secret values live in `ctx.credentials` records keyed `<owner>/<id>`. No route
- * and no command ever returns a secret, and no Agent tool is registered for
- * credential management — the model cannot read, write, or rotate a secret.
+ * ever returns a secret.
+ *
+ * Push is the one place a secret becomes usable. It is exposed to the agent as
+ * the `git_push` tool and to people as `/git-push`, both through the same Host
+ * method: the remote host must match a bound credential, the remote URL comes
+ * from the repository (never from the caller), force/tag pushes are not offered,
+ * and the secret only ever exists inside a throwaway askpass/key file.
  */
 
 import crypto from 'node:crypto'
@@ -12,6 +17,7 @@ import path from 'node:path'
 
 import { homeDir, readJson, writeJson, ids } from '../store.js'
 import { API_BASE, readJson as readBody, fail, json, safeSegment } from '../http.js'
+import { splitHost, sanitizeOutput, readRemoteUrl, buildPushEnv, runGit } from '../git.js'
 
 const OWNER = 'dsh-chiron-credentials'
 const PEPPER_ID = '__pepper'
@@ -88,7 +94,7 @@ async function list(ctx) {
   return views
 }
 
-async function createEntry(ctx, body) {
+async function createEntry(body) {
   const input = normalize(body)
   if (input.error) return fail(input.error)
   const now = new Date().toISOString()
@@ -99,7 +105,7 @@ async function createEntry(ctx, body) {
   return json({ entry: view(entry, undefined) })
 }
 
-async function updateEntry(ctx, body) {
+async function updateEntry(body) {
   const id = String(body?.id ?? '')
   const entries = await readEntries()
   const index = entries.findIndex((entry) => entry.id === id)
@@ -142,6 +148,114 @@ async function deleteEntry(ctx, body) {
   return json({ ok: true })
 }
 
+/* ------------------------------------------------------------------- push */
+
+/**
+ * Resolves a credential for one repository without touching a secret.
+ * Returns the entry, the secret, and what the caller needs to explain a refusal.
+ */
+async function resolveFor(ctx, cwd, remote) {
+  const remoteResult = await readRemoteUrl(cwd, remote)
+  if (remoteResult.error) return { error: `cannot read remote "${remote}": ${remoteResult.error}` }
+  const parsed = splitHost(remoteResult.url)
+  if (!parsed) return { error: `remote URL is not understood: ${remoteResult.url}` }
+
+  const entries = await readEntries()
+  const bound = entries.filter((entry) => entry.host === parsed.host)
+  if (bound.length === 0) {
+    const known = entries.map((entry) => entry.host).join(', ') || 'none'
+    return { error: `no credential is bound to ${parsed.host} (bound hosts: ${known})` }
+  }
+  const entry = bound[0]
+  const record = await ctx.credentials.readRecord(`${OWNER}/${entry.id}`)
+  const secret = record?.payload?.secret
+  if (!secret) return { error: `credential for ${parsed.host} has no secret; set one in the Chiron panel` }
+  return { entry, secret, remoteUrl: remoteResult.url, host: parsed.host }
+}
+
+export async function pushWithCredential(ctx, args) {
+  const cwd = String(args?.cwd ?? '').trim()
+  if (!cwd) return { ok: false, message: 'cwd is required (absolute path of the repository)' }
+  if (!path.isAbsolute(cwd)) return { ok: false, message: 'cwd must be an absolute path' }
+
+  let stat
+  try {
+    stat = await (await import('node:fs/promises')).stat(cwd)
+  } catch {
+    return { ok: false, message: `directory does not exist: ${cwd}` }
+  }
+  if (!stat.isDirectory()) return { ok: false, message: `not a directory: ${cwd}` }
+
+  const remote = String(args?.remote ?? 'origin').trim() || 'origin'
+  if (/^[^A-Za-z0-9._-]/.test(remote) || remote.includes('://')) {
+    return { ok: false, message: 'remote must be a configured remote name, not a URL' }
+  }
+  const branch = String(args?.branch ?? '').trim()
+  if (branch && (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith('-'))) {
+    return { ok: false, message: 'branch name contains unsupported characters' }
+  }
+
+  const resolved = await resolveFor(ctx, cwd, remote)
+  if (resolved.error) return { ok: false, message: resolved.error }
+
+  const { env, cleanup } = await buildPushEnv(resolved.entry, resolved.secret)
+  try {
+    const status = await runGit(['status', '--porcelain=v1', '--branch'], { cwd, env, timeoutMs: 20_000 })
+    const args_ = ['push', remote]
+    if (branch) args_.push(branch)
+    const pushed = await runGit(args_, { cwd, env, timeoutMs: 120_000 })
+    const output = sanitizeOutput(`${pushed.stdout}\n${pushed.stderr}`).trim()
+    return {
+      ok: pushed.code === 0,
+      message: pushed.code === 0
+        ? `pushed to ${resolved.host}${branch ? ` (${branch})` : ''}`
+        : `push failed (exit ${pushed.code})`,
+      host: resolved.host,
+      branch: branch || '(current)',
+      ahead: sanitizeOutput(status.stdout).trim().split('\n')[0] ?? '',
+      output: output.slice(-4000),
+      fingerprint: resolved.entry.fingerprint,
+    }
+  } finally {
+    await cleanup()
+  }
+}
+
+/* ------------------------------------------------------------------- tools */
+
+function pushTool(ctx) {
+  return {
+    name: 'git_push',
+    description:
+      'Push a Git repository to one of its remotes using a credential stored in the Chiron Git credentials panel. The remote host must match a bound credential; force and tag pushes are not available.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['cwd'],
+      properties: {
+        cwd: { type: 'string', description: 'Absolute path of the repository working tree.' },
+        remote: { type: 'string', description: 'Configured remote name; defaults to origin.' },
+        branch: { type: 'string', description: 'Branch to push; defaults to the current branch.' },
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value) }],
+    },
+    async execute(args) {
+      const result = await pushWithCredential(ctx, args)
+      const lines = [result.message]
+      if (result.host) lines.push(`host: ${result.host}`)
+      if (result.ahead) lines.push(`branch: ${result.ahead}`)
+      if (result.fingerprint) lines.push(`credential: ${result.fingerprint}`)
+      if (result.output) lines.push('---', result.output)
+      return lines.join('\n')
+    },
+  }
+}
+
+/* ----------------------------------------------------------------- feature */
+
 export function createCredentialsFeature(ctx) {
   return {
     id: 'credentials',
@@ -155,14 +269,25 @@ export function createCredentialsFeature(ctx) {
           if (request.method === 'GET') return json({ entries: await list(ctx) })
           const body = await readBody(request)
           const action = String(body?.action ?? 'create')
-          if (action === 'create') return createEntry(ctx, body)
-          if (action === 'update') return updateEntry(ctx, body)
+          if (action === 'create') return createEntry(body)
+          if (action === 'update') return updateEntry(body)
           if (action === 'secret') return setSecret(ctx, body)
           if (action === 'delete') return deleteEntry(ctx, body)
           return fail(`unknown action: ${action}`)
         },
       },
+      {
+        path: `${API_BASE}/credentials/push`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await readBody(request)
+          const result = await pushWithCredential(ctx, body)
+          return json(result, result.ok ? 200 : 400)
+        },
+      },
     ],
+    tools: [pushTool(ctx)],
     commands: [
       {
         name: 'git-cred',
@@ -181,6 +306,22 @@ export function createCredentialsFeature(ctx) {
               })
               .join('\n'),
           }
+        },
+      },
+      {
+        name: 'git-push',
+        description: 'Push a repository using a stored credential.',
+        input: { hint: '<absolute repo path> [remote] [branch]' },
+        handler: async ({ rawInput }) => {
+          const parts = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean)
+          if (parts.length === 0) {
+            return { kind: 'error', text: 'usage: /git-push <absolute repo path> [remote] [branch]' }
+          }
+          const result = await pushWithCredential(ctx, { cwd: parts[0], remote: parts[1], branch: parts[2] })
+          const lines = [result.message]
+          if (result.host) lines.push(`host: ${result.host}`)
+          if (result.output) lines.push('---', result.output)
+          return { kind: result.ok ? 'success' : 'error', text: lines.join('\n') }
         },
       },
     ],

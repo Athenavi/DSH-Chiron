@@ -4,8 +4,8 @@
 
 | 子功能 | 能力 | 开关 |
 |---|---|---|
-| Git 凭据 | 按主机保管 push 凭据（HTTPS token / Basic / SSH key），密钥进 Harness 凭据库，列表只回指纹；无 Agent 工具 | 设置页一键 |
-| 媒体库 | AES-256-GCM 加密落盘、按内容 HMAC 去重、真实文件夹树、全局作用域、下载解密 | 设置页一键 |
+| Git 凭据 | 按主机保管 push 凭据（HTTPS token / Basic / SSH key），密钥进 Harness 凭据库，列表只回指纹；**受控 push**：`git_push` 工具（agent 可用）与 `/git-push`（人可用），远程主机必须已绑定凭据，force/tag 不提供，密钥只在一次性 askpass/key 文件里存在 | 设置页一键 |
+| 媒体库 | AES-256-GCM 加密落盘、按内容 HMAC 去重、真实文件夹树、全局作用域；**列表预览**（图片内联、文本解码）、对话页编辑器下方常驻「上传 / 媒体库 / 存选中文本」条 | 设置页一键 |
 | IM 桥 | 出站钉钉/飞书/通用 webhook（自动加签）+ 入站公开监听（token 校验、只记录不驱动 Agent） | 设置页一键 |
 
 ## 安装
