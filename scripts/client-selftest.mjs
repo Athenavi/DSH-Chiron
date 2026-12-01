@@ -37,6 +37,7 @@ const ReactStub = {
 const registered = []
 const injected = []
 const beacons = []
+const interactions = []
 
 globalThis.window = {
   __ModuleLoader__: {
@@ -96,27 +97,44 @@ const ctx = {
       return typeof disposer === 'function' ? disposer : () => {}
     },
     register(options, component) {
-      registered.push({ slot: options.name, id: options.id, component })
+      registered.push({ slot: options.name, id: options.id ?? options.key, component })
       return () => {}
     },
+  },
+  uiConversation: {
+    interactions: {
+      register(definition) {
+        interactions.push(definition)
+        return () => {}
+      },
+    },
+  },
+  get(name) {
+    return ctx[name]
   },
 }
 
 factory.apply(ctx)
 
-check(injected.length === 4, 'four slots injected')
-check(
-  ['shell.overlay', 'sidebar.footer.action', 'settings.section', 'conversation.composer.dock'].every((slot) =>
-    injected.includes(slot),
-  ),
-  'injects overlay, sidebar footer, settings section and composer dock',
-)
-check(registered.length === 4, 'four registrations created')
+const SLOTS = [
+  'shell.overlay',
+  'sidebar.footer.action',
+  'settings.section',
+  'conversation.composer.dock',
+  'conversation.chat.assistant-actions',
+  'conversation.chat.text-interaction',
+]
+
+check(injected.length === 6, 'six slots injected')
+check(SLOTS.every((slot) => injected.includes(slot)), 'injects overlay, launcher, settings, composer dock, assistant action, text interaction')
+check(registered.length === 6, 'six registrations created')
+check(interactions.length === 1, 'one text interaction registered')
+check(interactions[0]?.id === 'chiron-media-capture', 'text interaction id matches the keyed slot')
 check(registered.every((entry) => typeof entry.component === 'function'), 'each registration has a component')
 
 await new Promise((resolve) => setTimeout(resolve, 10))
 check(beacons.length === 1, 'load beacon sent once')
-check(beacons[0]?.body?.slots?.length === 4, 'beacon reports four registered slots')
+check(beacons[0]?.body?.slots?.length === 7, 'beacon reports six slots plus the interaction')
 check(Array.isArray(beacons[0]?.body?.failures) && beacons[0].body.failures.length === 0, 'beacon reports no registration failures')
 
 /* -------------------------------------------------- component tree construction */

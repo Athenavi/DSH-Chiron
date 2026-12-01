@@ -216,6 +216,14 @@ result = await call('/api/chiron/media/delete', { method: 'POST', body: { id: it
 check(result.body.blobRemoved === true, 'deleting the last reference removes the blob')
 check((await call(DOWNLOAD + `?id=${itemId}`)).status === 404, 'download of a deleted item is rejected')
 
+/* ------------------------------------------------------- 4b. native preview bridge */
+
+let extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: {} })
+check(extractResult.status === 404, 'extract rejects an unknown id')
+const keepId = (await call(UPLOAD, { method: 'POST', body: { name: 'keep.txt', mime: 'text/plain', data: Buffer.from('keep me').toString('base64') } })).body.item.id
+extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: { id: keepId } })
+check(extractResult.status === 409, 'extract reports a missing working directory instead of guessing')
+
 /* ------------------------------------------------------------------- 5. im */
 
 result = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'create', platform: 'generic', label: 'test', url: 'https://example.invalid/hook' } })

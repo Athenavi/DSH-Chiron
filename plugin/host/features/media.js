@@ -6,10 +6,13 @@
  * probed for "do you have this file?"), and organised as a real folder tree.
  * Scope is global: any session may read it through the same routes.
  *
- * Keystore note: the vault keys derive from a random master key in
- * `keystore.json`. Binding that master key to the account identity (so an
- * offline Host cannot unlock the library) is the next step; the storage format
- * already leaves room for it because only the wrapping of `master` changes.
+ * Two read paths exist because the Harness can only render files that live in a
+ * session workspace:
+ *   - `download` returns base64 for the plugin's own UI;
+ *   - `extract` writes a decrypted copy under `<cwd>/.dsh-media-preview/` and
+ *     returns the workspace-relative path, so the native document preview
+ *     (`ctx.sidebarRight.openResource`) can render it with image/pdf/office
+ *     support. The caller deletes the copy when the tab closes.
  */
 
 import crypto from 'node:crypto'
@@ -192,6 +195,48 @@ async function download(id) {
   })
 }
 
+/**
+ * Decrypts one item into `<workspace>/.dsh-media-preview/<item>-<name>` so the
+ * native preview can open it as a workspace file. Returns the relative path.
+ */
+async function extract(ctx, body) {
+  const id = String(body?.id ?? '')
+  const meta = await readMeta()
+  const item = meta.items.find((entry) => entry.id === id)
+  if (!item) return fail('unknown media item', 404)
+
+  const workingDirectory = ctx.get('workingDirectory')
+  const root = workingDirectory?.defaultDirectory
+  if (!root) return fail('no working directory is available for the preview copy', 409)
+
+  const vault = await keys()
+  let payload
+  try {
+    payload = await fs.readFile(blobPath(item.dedupId))
+  } catch {
+    return fail('blob is missing from the vault', 410)
+  }
+  let plaintext
+  try {
+    plaintext = decrypt(vault.enc, payload, Buffer.from(item.dedupId, 'utf8'))
+  } catch {
+    return fail('blob failed authentication', 422)
+  }
+
+  const directory = path.join(root, '.dsh-media-preview')
+  await ensureDir(directory)
+  const safeName = item.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || 'file'
+  const fileName = `${item.id}-${safeName}`
+  await fs.writeFile(path.join(directory, fileName), plaintext)
+  return json({
+    relPath: `.dsh-media-preview/${fileName}`,
+    absolutePath: path.join(directory, fileName),
+    name: item.name,
+    mime: item.mime,
+    size: plaintext.length,
+  })
+}
+
 async function deleteItem(body) {
   const id = String(body?.id ?? '')
   const meta = await readMeta()
@@ -204,7 +249,7 @@ async function deleteItem(body) {
   return json({ ok: true, blobRemoved: !stillReferenced })
 }
 
-export function createMediaFeature() {
+export function createMediaFeature(ctx) {
   return {
     id: 'media',
     label: '媒体库',
@@ -247,6 +292,12 @@ export function createMediaFeature() {
         methods: ['POST'],
         requestBody: 'buffered',
         fetch: async (request) => deleteItem(await readBody(request)),
+      },
+      {
+        path: `${API_BASE}/media/extract`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => extract(ctx, await readBody(request)),
       },
     ],
     commands: [

@@ -1,16 +1,19 @@
 /**
- * dsh-chiron — Client half.
+ * dsh-chiron — Client half (v2 design).
  *
- * Entry points (each registered independently so one failing seat cannot hide
- * the others):
- *   1. `shell.overlay`      — the Chiron panel itself (full-screen dialog)
- *   2. `sidebar.footer.action` — the button that opens it
- *   3. `settings.section`   — the same panel inside Settings
+ * Design system notes:
+ *   - only the tokens the Theme service actually publishes are used
+ *     (`--dsw-alias-bg-overlay|bg-layer-1|bg-layer-2|border-l1|border-l2|
+ *      label-primary|label-secondary|brand-primary|state-*`); the earlier build
+ *     referenced `--dsw-alias-bg-primary`, which does not exist and made every
+ *     surface fall back to transparent;
+ *   - one panel surface, one rail, one content column; cards never nest more
+ *     than once, controls are 28px tall, body text 13px / meta 12px;
+ *   - every async action reports through a single toast, never inline noise.
  *
- * The panel talks to `/api/chiron/...`; the connection layer authenticates the
- * call, so no token handling lives here. A one-shot beacon records whether this
- * module actually ran in the browser, which is the only way to tell "not
- * delivered" from "rendered nothing" without browser control.
+ * Entry points (registered independently so one failing seat cannot hide the
+ * others): `shell.overlay` panel, `sidebar.footer.action` launcher,
+ * `settings.section` page, `conversation.composer.dock` media bar.
  */
 
 window.__ModuleLoader__.load({
@@ -18,89 +21,176 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useState } = React
+    const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '1.2.0'
+    const REVISION = '2.1.0'
 
-    /* ------------------------------------------------------------ open state */
+    /* --------------------------------------------------------------- design */
 
-    let open = false
-    const listeners = new Set()
-    const setOpen = (next) => {
-      open = next
-      for (const listener of [...listeners]) {
-        try {
-          listener()
-        } catch {
-          /* a listener must not break the others */
-        }
-      }
-    }
-    const useOpen = () => {
-      const [, force] = useState(0)
-      useEffect(() => {
-        const listener = () => force((value) => value + 1)
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      }, [])
-      return open
+    const t = {
+      surface: 'var(--dsw-alias-bg-overlay, #fff)',
+      card: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.06))',
+      inset: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.10))',
+      border: 'var(--dsw-alias-border-l1, rgba(127,127,127,0.22))',
+      borderStrong: 'var(--dsw-alias-border-l2, rgba(127,127,127,0.34))',
+      text: 'var(--dsw-alias-label-primary, currentColor)',
+      muted: 'var(--dsw-alias-label-secondary, rgba(127,127,127,0.9))',
+      brand: 'var(--dsw-alias-brand-primary, #3b82f6)',
+      danger: 'var(--dsw-alias-state-error-primary, #d9534f)',
+      ok: 'var(--dsw-alias-state-success-primary, #2e9e5b)',
+      warn: 'var(--dsw-alias-state-warn-primary, #c98a00)',
+      radius: 12,
+      radiusSm: 8,
+      mono: 'var(--dsw-font-mono, ui-monospace, monospace)',
     }
 
-    /* ----------------------------------------------------------------- utils */
-
-    const css = {
-      card: {
-        border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
-        borderRadius: 10,
-        padding: 14,
-        background: 'var(--dsw-alias-bg-secondary, rgba(0,0,0,0.02))',
+    const s = {
+      overlay: {
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(8,10,14,0.44)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 2147483000,
+        padding: 24,
+        boxSizing: 'border-box',
       },
-      row: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-      input: {
-        flex: '1 1 140px',
-        minWidth: 110,
-        padding: '6px 8px',
+      panel: {
+        width: 'min(1040px, 96vw)',
+        height: 'min(760px, 90vh)',
+        display: 'grid',
+        gridTemplateColumns: '196px 1fr',
+        gridTemplateRows: '52px 1fr',
+        background: t.surface,
+        color: t.text,
+        border: `1px solid ${t.border}`,
+        borderRadius: 16,
+        overflow: 'hidden',
+        boxShadow: '0 32px 80px rgba(0,0,0,0.35)',
+        fontFamily: 'inherit',
+      },
+      header: {
+        gridColumn: '1 / span 2',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '0 16px',
+        borderBottom: `1px solid ${t.border}`,
+      },
+      rail: {
+        borderRight: `1px solid ${t.border}`,
+        padding: 10,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 4,
+        overflow: 'auto',
+      },
+      railItem: (active) => ({
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '8px 10px',
+        borderRadius: t.radiusSm,
+        border: 'none',
+        background: active ? t.inset : 'transparent',
+        color: t.text,
         fontSize: 13,
-        borderRadius: 6,
-        border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.16))',
-        background: 'var(--dsw-alias-bg-primary, #fff)',
-        color: 'inherit',
+        fontWeight: active ? 600 : 500,
+        cursor: 'pointer',
+        textAlign: 'left',
+        width: '100%',
+      }),
+      content: { padding: 16, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 14 },
+      card: {
+        background: t.card,
+        border: `1px solid ${t.border}`,
+        borderRadius: t.radius,
+        padding: 14,
+      },
+      cardHead: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 },
+      h2: { margin: 0, fontSize: 15, fontWeight: 600, letterSpacing: 0.1 },
+      h3: { margin: 0, fontSize: 13, fontWeight: 600 },
+      meta: { fontSize: 12, color: t.muted, margin: 0, lineHeight: 1.6 },
+      row: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+      spacer: { flex: '1 1 auto' },
+      input: {
+        height: 30,
+        padding: '0 10px',
+        fontSize: 13,
+        color: t.text,
+        background: t.inset,
+        border: `1px solid ${t.border}`,
+        borderRadius: t.radiusSm,
+        outline: 'none',
+        minWidth: 0,
       },
       button: {
-        padding: '6px 12px',
+        height: 30,
+        padding: '0 12px',
         fontSize: 13,
-        borderRadius: 6,
-        border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.16))',
-        background: 'var(--dsw-alias-bg-primary, #fff)',
-        color: 'inherit',
+        color: t.text,
+        background: 'transparent',
+        border: `1px solid ${t.borderStrong}`,
+        borderRadius: t.radiusSm,
         cursor: 'pointer',
+        whiteSpace: 'nowrap',
       },
       primary: {
-        padding: '6px 14px',
+        height: 30,
+        padding: '0 14px',
         fontSize: 13,
-        borderRadius: 6,
-        border: '1px solid transparent',
-        background: 'var(--dsw-alias-accent-fill, #247bbf)',
         color: '#fff',
+        background: t.brand,
+        border: '1px solid transparent',
+        borderRadius: t.radiusSm,
         cursor: 'pointer',
+        whiteSpace: 'nowrap',
       },
-      danger: {
-        padding: '4px 10px',
+      dangerBtn: {
+        height: 28,
+        padding: '0 10px',
         fontSize: 12,
-        borderRadius: 6,
-        border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.16))',
+        color: t.danger,
         background: 'transparent',
-        color: 'var(--dsw-alias-danger-fill, #c0392b)',
+        border: `1px solid ${t.border}`,
+        borderRadius: t.radiusSm,
         cursor: 'pointer',
       },
+      chip: (tone) => ({
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        height: 20,
+        padding: '0 8px',
+        fontSize: 11,
+        borderRadius: 10,
+        color: tone === 'ok' ? t.ok : tone === 'warn' ? t.warn : tone === 'danger' ? t.danger : t.muted,
+        background: t.inset,
+        border: `1px solid ${t.border}`,
+      }),
       table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
-      th: { textAlign: 'left', fontWeight: 500, padding: '6px 8px', opacity: 0.62, fontSize: 12 },
-      td: { padding: '7px 8px', borderTop: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.08))' },
-      error: { color: 'var(--dsw-alias-danger-fill, #c0392b)', fontSize: 13, margin: '0 0 8px' },
-      hint: { fontSize: 12, opacity: 0.6, margin: 0 },
-      mono: { fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 12 },
+      th: { textAlign: 'left', fontWeight: 500, fontSize: 11, color: t.muted, padding: '6px 8px', textTransform: 'uppercase', letterSpacing: 0.4 },
+      td: { padding: '9px 8px', borderTop: `1px solid ${t.border}`, verticalAlign: 'middle' },
+      empty: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, padding: '28px 12px', color: t.muted, fontSize: 13 },
+      toast: {
+        position: 'fixed',
+        left: '50%',
+        bottom: 28,
+        transform: 'translateX(-50%)',
+        padding: '8px 16px',
+        fontSize: 12,
+        borderRadius: 999,
+        background: t.surface,
+        color: t.text,
+        border: `1px solid ${t.border}`,
+        boxShadow: '0 12px 32px rgba(0,0,0,0.24)',
+        zIndex: 2147483001,
+      },
     }
+
+    /* ------------------------------------------------------------- plumbing */
 
     async function api(path, payload) {
       const response = await fetch(`${API}${path}`, {
@@ -116,39 +206,250 @@ window.__ModuleLoader__.load({
       } catch {
         body = { error: `unreadable response (${response.status})` }
       }
-      if (!response.ok) throw new Error(body.error || `request failed (${response.status})`)
+      if (!response.ok) throw new Error(body.error || body.message || `request failed (${response.status})`)
       return body
     }
 
-    function Toggle({ enabled, onChange, busy }) {
+    const bytesLabel = (size) => {
+      if (!Number.isFinite(size)) return '—'
+      if (size < 1024) return `${size} B`
+      if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+      return `${(size / 1024 / 1024).toFixed(2)} MB`
+    }
+
+    const toastBus = { listeners: new Set(), push(message) { for (const fn of [...this.listeners]) fn(message) } }
+
+    /* --------------------------------------------------- host service access */
+
+    /** Captured in apply(); every helper below degrades to a no-op when a service is absent. */
+    let activeCtx = null
+
+    function svc(name) {
+      if (!activeCtx) return undefined
+      try {
+        const direct = activeCtx[name]
+        if (direct) return direct
+      } catch {
+        /* property access on a Context proxy may throw for unknown names */
+      }
+      try {
+        return typeof activeCtx.get === 'function' ? activeCtx.get(name) : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    function currentSessionId() {
+      try {
+        const ui = svc('uiSession')
+        const key = ui?.adapter?.current?.getSnapshot?.()?.key
+        if (key) return key
+      } catch {
+        /* fall through */
+      }
+      try {
+        const right = svc('sidebarRight')
+        const mounted = right?.mounted?.getSnapshot?.()
+        if (mounted) return mounted
+      } catch {
+        /* fall through */
+      }
+      return undefined
+    }
+
+    function workspaceAddress(sessionId, relPath) {
+      const segments = String(relPath).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').split('/')
+      return `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${segments.map(encodeURIComponent).join('/')}`
+    }
+
+    const base64ToBytes = (base64) => Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))
+    const bytesToBase64 = (bytes) => {
+      let binary = ''
+      for (const byte of bytes) binary += String.fromCharCode(byte)
+      return btoa(binary)
+    }
+
+    async function saveTextToLibrary(text, name) {
+      return api('/media/upload', {
+        name,
+        mime: 'text/markdown',
+        folderId: 'root',
+        data: bytesToBase64(new TextEncoder().encode(text)),
+      })
+    }
+
+    /**
+     * Opens one library item in the Harness's own document preview. The preview
+     * can only read workspace files, so the Host writes a decrypted copy under
+     * `.dsh-media-preview/` first; deleting it is left to the user/GC because the
+     * tab closes without a reliable callback here.
+     */
+    async function openNativePreview(item) {
+      const sessionId = currentSessionId()
+      const right = svc('sidebarRight')
+      if (!sessionId || !right || typeof right.openResource !== 'function') {
+        throw new Error('当前没有屏上会话，原生预览不可用')
+      }
+      const extracted = await api('/media/extract', { id: item.id })
+      right.openResource(workspaceAddress(sessionId, extracted.relPath))
+    }
+
+    /** Adds library items to the composer's pending attachments via the official draft path. */
+    async function attachItemsToComposer(items) {
+      const conversation = svc('conversation')
+      const sessions = svc('sessions')
+      const sessionId = currentSessionId()
+      if (!conversation || !sessions || !sessionId) throw new Error('当前没有可用的会话')
+      if (typeof conversation.createDrafts !== 'function') throw new Error('该版本不支持往输入框添加附件')
+
+      const files = []
+      for (const item of items) {
+        const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+        files.push(new File([base64ToBytes(body.data)], item.name, { type: item.mime || 'application/octet-stream' }))
+      }
+      const drafts = conversation.createDrafts(sessionId, files, true)
+      if (!Array.isArray(drafts) || drafts.length === 0) throw new Error('无法创建草稿附件')
+
+      const scope = sessions.scope ? sessions.scope(sessionId) : undefined
+      if (!scope) {
+        conversation.releaseDraftAttachments?.(drafts)
+        throw new Error('会话作用域不可用')
+      }
+      const shell = conversation.input.for(scope)
+      const accepted = shell.addAttachments(drafts.map((draft) => draft.id))
+      if (!accepted) {
+        conversation.releaseDraftAttachments?.(drafts)
+        throw new Error('输入框正忙，稍后再试')
+      }
+    }
+
+    /** Reads one assistant answer's text out of the chat snapshot by durable message id. */
+    function answerTextFor(useChat, messageId) {
+      if (typeof useChat !== 'function' || !messageId) return ''
+      try {
+        return (
+          useChat((snapshot) => {
+            const nodes = snapshot?.nodes
+            if (!nodes) return ''
+            const list = typeof nodes.values === 'function' ? nodes.values() : []
+            for (const node of list) {
+              const data = node?.data
+              if (!data || data.finalNode?.messageId !== messageId) continue
+              const blocks = Array.isArray(data.blocks) ? data.blocks : []
+              return blocks
+                .filter((block) => block && block.kind === 'text')
+                .map((block) => block.text)
+                .join('')
+            }
+            return ''
+          }) ?? ''
+        )
+      } catch {
+        return ''
+      }
+    }
+    function useToast() {
+      const [message, setMessage] = useState('')
+      useEffect(() => {
+        const fn = (next) => setMessage(next)
+        toastBus.listeners.add(fn)
+        return () => toastBus.listeners.delete(fn)
+      }, [])
+      useEffect(() => {
+        if (!message) return undefined
+        const timer = setTimeout(() => setMessage(''), 2600)
+        return () => clearTimeout(timer)
+      }, [message])
+      return message
+    }
+
+    /* ------------------------------------------------------------- open state */
+
+    let open = false
+    const openListeners = new Set()
+    const setOpen = (next) => {
+      open = next
+      for (const fn of [...openListeners]) {
+        try {
+          fn()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const useOpen = () => {
+      const [, force] = useState(0)
+      useEffect(() => {
+        const fn = () => force((value) => value + 1)
+        openListeners.add(fn)
+        return () => openListeners.delete(fn)
+      }, [])
+      return open
+    }
+
+    /* ------------------------------------------------------------ primitives */
+
+    function Button({ children, kind, onClick, disabled, title, style }) {
+      const base = kind === 'primary' ? s.primary : kind === 'danger' ? s.dangerBtn : s.button
+      return h(
+        'button',
+        { type: 'button', title, disabled: Boolean(disabled), onClick, style: { ...base, opacity: disabled ? 0.55 : 1, ...style } },
+        children,
+      )
+    }
+
+    function Field({ label, children, hint }) {
+      return h(
+        'label',
+        { style: { display: 'flex', flexDirection: 'column', gap: 4, flex: '1 1 150px', minWidth: 120 } },
+        h('span', { style: { fontSize: 11, color: t.muted } }, label),
+        children,
+        hint ? h('span', { style: { fontSize: 11, color: t.muted } }, hint) : null,
+      )
+    }
+
+    function Empty({ text, hint }) {
+      return h(
+        'div',
+        { style: s.empty },
+        h('div', { style: { fontSize: 22, opacity: 0.5 } }, '∅'),
+        h('div', null, text),
+        hint ? h('div', { style: { fontSize: 11 } }, hint) : null,
+      )
+    }
+
+    function Switch({ checked, onChange, busy }) {
       return h(
         'button',
         {
-          onClick: () => onChange(!enabled),
-          disabled: Boolean(busy),
+          type: 'button',
           role: 'switch',
-          'aria-checked': enabled ? 'true' : 'false',
+          'aria-checked': checked ? 'true' : 'false',
+          disabled: Boolean(busy),
+          onClick: () => onChange(!checked),
           style: {
-            width: 42,
-            height: 22,
-            borderRadius: 11,
-            border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.16))',
-            background: enabled ? 'var(--dsw-alias-accent-fill, #247bbf)' : 'rgba(0,0,0,0.12)',
+            width: 36,
+            height: 20,
+            borderRadius: 10,
+            border: `1px solid ${t.border}`,
+            background: checked ? t.brand : t.inset,
             position: 'relative',
             cursor: 'pointer',
             flex: '0 0 auto',
+            transition: 'background 120ms ease',
           },
         },
         h('span', {
           style: {
             position: 'absolute',
-            top: 2,
-            left: enabled ? 22 : 2,
+            top: 1,
+            left: checked ? 17 : 1,
             width: 16,
             height: 16,
             borderRadius: 8,
             background: '#fff',
             transition: 'left 120ms ease',
+            boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
           },
         }),
       )
@@ -156,37 +457,43 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------ credentials */
 
-    function CredentialsPanel() {
+    const KINDS = [
+      ['https-token', 'HTTPS token'],
+      ['https-basic', 'HTTPS 用户 + 密码'],
+      ['ssh-key', 'SSH 私钥'],
+    ]
+
+    function CredentialsView({ toast }) {
       const [entries, setEntries] = useState([])
-      const [error, setError] = useState('')
+      const [loading, setLoading] = useState(true)
       const [draft, setDraft] = useState({ host: '', kind: 'https-token', label: '', username: '' })
       const [secretFor, setSecretFor] = useState(null)
       const [secretValue, setSecretValue] = useState('')
-      const [note, setNote] = useState('')
       const [busy, setBusy] = useState(false)
 
       const reload = useCallback(async () => {
         try {
           const body = await api('/credentials/entries')
           setEntries(Array.isArray(body.entries) ? body.entries : [])
-          setError('')
         } catch (cause) {
-          setError(cause.message)
+          toast(cause.message)
+        } finally {
+          setLoading(false)
         }
-      }, [])
+      }, [toast])
 
       useEffect(() => {
         reload()
       }, [reload])
 
-      const run = async (fn) => {
+      const act = async (fn, done) => {
         setBusy(true)
-        setError('')
         try {
           await fn()
           await reload()
+          if (done) toast(done)
         } catch (cause) {
-          setError(cause.message)
+          toast(cause.message)
         } finally {
           setBusy(false)
         }
@@ -194,424 +501,602 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: css.card },
-        h('p', { style: css.hint }, '按主机保管 push 凭据；密钥进 Harness 凭据库，列表只显示是否已配置与指纹。模型无法读取或写入。'),
-        error ? h('p', { style: css.error }, error) : null,
-        note ? h('p', { style: css.hint }, note) : null,
-        entries.length > 0
-          ? h(
-              'table',
-              { style: { ...css.table, marginTop: 8 } },
-              h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', { style: css.th }, '主机'),
-                  h('th', { style: css.th }, '类型'),
-                  h('th', { style: css.th }, '标签'),
-                  h('th', { style: css.th }, '密钥'),
-                  h('th', { style: css.th }, '指纹'),
-                  h('th', { style: css.th }, ''),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                entries.map((entry) =>
-                  h(
-                    'tr',
-                    { key: entry.id },
-                    h('td', { style: css.td }, entry.host),
-                    h('td', { style: css.td }, entry.kind),
-                    h('td', { style: css.td }, entry.label),
-                    h('td', { style: css.td }, entry.hasSecret ? '已配置' : '—'),
-                    h('td', { style: { ...css.td, ...css.mono } }, entry.fingerprint || '—'),
-                    h(
-                      'td',
-                      { style: { ...css.td, whiteSpace: 'nowrap' } },
-                      h(
-                        'button',
-                        {
-                          style: css.button,
-                          onClick: () => {
-                            setSecretFor(secretFor === entry.id ? null : entry.id)
-                            setSecretValue('')
-                          },
-                        },
-                        entry.hasSecret ? '轮换' : '设置密钥',
-                      ),
-                      h('span', { style: { width: 6, display: 'inline-block' } }),
-                      h(
-                        'button',
-                        {
-                          style: css.danger,
-                          onClick: () => {
-                            if (!window.confirm('删除该主机凭据？使用它的项目将无法再 push。')) return
-                            run(() => api('/credentials/entries', { action: 'delete', id: entry.id }))
-                          },
-                        },
-                        '删除',
-                      ),
-                    ),
-                    secretFor === entry.id
-                      ? h(
-                          'td',
-                          { colSpan: 6, style: css.td },
-                          h(
-                            'div',
-                            { style: css.row },
-                            h('input', {
-                              style: css.input,
-                              type: 'password',
-                              autoComplete: 'off',
-                              placeholder: entry.kind === 'ssh-key' ? '粘贴私钥 PEM' : '粘贴 token / 密码',
-                              value: secretValue,
-                              onChange: (event) => setSecretValue(event.target.value),
-                            }),
-                            h(
-                              'button',
-                              {
-                                style: css.primary,
-                                disabled: busy || secretValue.length === 0,
-                                onClick: () =>
-                                  run(async () => {
-                                    await api('/credentials/entries', { action: 'secret', id: entry.id, secret: secretValue })
-                                    setSecretFor(null)
-                                    setSecretValue('')
-                                    setNote('密钥已保存（不可再读取，只能轮换）')
-                                  }),
-                              },
-                              '保存',
-                            ),
-                          ),
-                        )
-                      : null,
-                  ),
-                ),
-              ),
-            )
-          : h('p', { style: { ...css.hint, marginTop: 8 } }, '还没有凭据。'),
+        { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         h(
           'div',
-          { style: { ...css.row, marginTop: 12 } },
-          h('input', {
-            style: css.input,
-            placeholder: 'github.com',
-            value: draft.host,
-            onChange: (event) => setDraft({ ...draft, host: event.target.value }),
-          }),
+          { style: s.card },
           h(
-            'select',
-            {
-              style: { ...css.input, flex: '0 0 170px' },
-              value: draft.kind,
-              onChange: (event) => setDraft({ ...draft, kind: event.target.value }),
-            },
-            h('option', { value: 'https-token' }, 'HTTPS token'),
-            h('option', { value: 'https-basic' }, 'HTTPS 用户名 + 密码'),
-            h('option', { value: 'ssh-key' }, 'SSH 私钥'),
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '主机凭据'),
+            h('span', { style: s.spacer }),
+            h('span', { style: s.meta }, `${entries.length} 台主机`),
           ),
-          draft.kind === 'https-basic'
-            ? h('input', {
-                style: css.input,
-                placeholder: '用户名',
-                value: draft.username,
-                onChange: (event) => setDraft({ ...draft, username: event.target.value }),
-              })
-            : null,
-          h('input', {
-            style: css.input,
-            placeholder: '标签（可留空）',
-            value: draft.label,
-            onChange: (event) => setDraft({ ...draft, label: event.target.value }),
-          }),
+          loading
+            ? h('p', { style: s.meta }, '读取中…')
+            : entries.length === 0
+              ? h(Empty, { text: '还没有凭据', hint: '在下方添加主机，然后设置密钥' })
+              : h(
+                  'table',
+                  { style: s.table },
+                  h(
+                    'thead',
+                    null,
+                    h(
+                      'tr',
+                      null,
+                      h('th', { style: s.th }, '主机'),
+                      h('th', { style: s.th }, '类型'),
+                      h('th', { style: s.th }, '标签'),
+                      h('th', { style: s.th }, '密钥'),
+                      h('th', { style: s.th }, '指纹'),
+                      h('th', { style: { ...s.th, textAlign: 'right' } }, ''),
+                    ),
+                  ),
+                  h(
+                    'tbody',
+                    null,
+                    entries.map((entry) =>
+                      h(
+                        'tr',
+                        { key: entry.id },
+                        h('td', { style: { ...s.td, fontWeight: 500 } }, entry.host),
+                        h(
+                          'td',
+                          { style: s.td },
+                          h('span', { style: s.chip() }, entry.kind),
+                        ),
+                        h('td', { style: { ...s.td, color: t.muted } }, entry.label),
+                        h(
+                          'td',
+                          { style: s.td },
+                          h(
+                            'span',
+                            { style: s.chip(entry.hasSecret ? 'ok' : 'warn') },
+                            entry.hasSecret ? '已配置' : '未配置',
+                          ),
+                        ),
+                        h('td', { style: { ...s.td, fontFamily: t.mono, fontSize: 12, color: t.muted } }, entry.fingerprint || '—'),
+                        h(
+                          'td',
+                          { style: { ...s.td, textAlign: 'right', whiteSpace: 'nowrap' } },
+                          h(
+                            Button,
+                            {
+                              onClick: () => {
+                                setSecretFor(secretFor === entry.id ? null : entry.id)
+                                setSecretValue('')
+                              },
+                            },
+                            entry.hasSecret ? '轮换' : '设置密钥',
+                          ),
+                          h('span', { style: { width: 6, display: 'inline-block' } }),
+                          h(
+                            Button,
+                            {
+                              kind: 'danger',
+                              onClick: () => {
+                                if (!window.confirm(`删除 ${entry.host} 的凭据？绑定它的项目将无法 push。`)) return
+                                act(() => api('/credentials/entries', { action: 'delete', id: entry.id }), '已删除')
+                              },
+                            },
+                            '删除',
+                          ),
+                        ),
+                        secretFor === entry.id
+                          ? h(
+                              'td',
+                              { colSpan: 6, style: { ...s.td, background: t.inset } },
+                              h(
+                                'div',
+                                { style: s.row },
+                                h('input', {
+                                  style: { ...s.input, flex: '1 1 260px' },
+                                  type: 'password',
+                                  autoComplete: 'off',
+                                  placeholder: entry.kind === 'ssh-key' ? '粘贴私钥 PEM（保存后不可再读）' : '粘贴 token / 密码（保存后不可再读）',
+                                  value: secretValue,
+                                  onChange: (event) => setSecretValue(event.target.value),
+                                }),
+                                h(
+                                  Button,
+                                  {
+                                    kind: 'primary',
+                                    disabled: busy || secretValue.length === 0,
+                                    onClick: () =>
+                                      act(async () => {
+                                        await api('/credentials/entries', { action: 'secret', id: entry.id, secret: secretValue })
+                                        setSecretFor(null)
+                                        setSecretValue('')
+                                      }, '密钥已保存'),
+                                  },
+                                  '保存',
+                                ),
+                              ),
+                            )
+                          : null,
+                      ),
+                    ),
+                  ),
+                ),
+        ),
+        h(
+          'div',
+          { style: s.card },
+          h('div', { style: s.cardHead }, h('h3', { style: s.h3 }, '添加主机')),
           h(
-            'button',
-            {
-              style: css.primary,
-              disabled: busy || draft.host.trim().length === 0,
-              onClick: () =>
-                run(async () => {
-                  await api('/credentials/entries', { action: 'create', ...draft })
-                  setDraft({ host: '', kind: 'https-token', label: '', username: '' })
-                }),
-            },
-            '添加',
+            'div',
+            { style: s.row },
+            h(
+              Field,
+              { label: '主机' },
+              h('input', {
+                style: { ...s.input, width: '100%' },
+                placeholder: 'github.com',
+                value: draft.host,
+                onChange: (event) => setDraft({ ...draft, host: event.target.value }),
+              }),
+            ),
+            h(
+              Field,
+              { label: '类型' },
+              h(
+                'select',
+                {
+                  style: { ...s.input, width: '100%' },
+                  value: draft.kind,
+                  onChange: (event) => setDraft({ ...draft, kind: event.target.value }),
+                },
+                KINDS.map(([value, text]) => h('option', { key: value, value }, text)),
+              ),
+            ),
+            draft.kind === 'https-basic'
+              ? h(
+                  Field,
+                  { label: '用户名' },
+                  h('input', {
+                    style: { ...s.input, width: '100%' },
+                    value: draft.username,
+                    onChange: (event) => setDraft({ ...draft, username: event.target.value }),
+                  }),
+                )
+              : null,
+            h(
+              Field,
+              { label: '标签（可空）' },
+              h('input', {
+                style: { ...s.input, width: '100%' },
+                value: draft.label,
+                onChange: (event) => setDraft({ ...draft, label: event.target.value }),
+              }),
+            ),
+            h(
+              Button,
+              {
+                kind: 'primary',
+                disabled: busy || draft.host.trim().length === 0,
+                onClick: () =>
+                  act(async () => {
+                    await api('/credentials/entries', { action: 'create', ...draft })
+                    setDraft({ host: '', kind: 'https-token', label: '', username: '' })
+                  }, '主机已添加'),
+              },
+              '添加',
+            ),
+          ),
+          h(
+            'p',
+            { style: { ...s.meta, marginTop: 10 } },
+            '模型侧没有读取凭据的工具；只有 git_push 与 /git-push 会在受控范围内使用它。',
           ),
         ),
       )
     }
 
-    /* ------------------------------------------------------------------ media */
+    /* ----------------------------------------------------------------- media */
 
-    function downloadItem(item) {
-      api(`/media/download?id=${encodeURIComponent(item.id)}`).then((body) => {
-        const binary = atob(body.data)
-        const bytes = new Uint8Array(binary.length)
-        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-        const url = URL.createObjectURL(new Blob([bytes], { type: item.mime || 'application/octet-stream' }))
-        const anchor = document.createElement('a')
-        anchor.href = url
-        anchor.download = item.name
-        anchor.click()
-        URL.revokeObjectURL(url)
-      })
-    }
-
-    /** Loads one item for inline preview: images as a data URL, text decoded, others metadata only. */
-    async function loadPreview(item) {
-      const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
-      const mime = item.mime || 'application/octet-stream'
-      if (mime.startsWith('image/')) {
-        return { kind: 'image', name: item.name, mime, src: `data:${mime};base64,${body.data}` }
-      }
-      if (mime.startsWith('text/') || /json|xml|javascript|markdown|csv/.test(mime)) {
-        const text = new TextDecoder().decode(
-          Uint8Array.from(atob(body.data), (character) => character.charCodeAt(0)),
-        )
-        return { kind: 'text', name: item.name, mime, text: text.slice(0, 20000) }
-      }
-      return { kind: 'other', name: item.name, mime, size: item.size }
-    }
-
-    function saveTextToLibrary(text, name) {
-      const bytes = new TextEncoder().encode(text)
-      let binary = ''
-      for (const byte of bytes) binary += String.fromCharCode(byte)
-      return api('/media/upload', {
-        name,
-        mime: 'text/markdown',
-        folderId: 'root',
-        data: btoa(binary),
-      })
-    }
-
-    function MediaPanel() {
+    function MediaView({ toast }) {
       const [tree, setTree] = useState({ folders: [], items: [], usage: { items: 0, bytes: 0, blobs: 0 } })
-      const [error, setError] = useState('')
-      const [folderName, setFolderName] = useState('')
+      const [loading, setLoading] = useState(true)
       const [folderId, setFolderId] = useState('root')
-      const [busy, setBusy] = useState(false)
-      const [note, setNote] = useState('')
+      const [selection, setSelection] = useState([])
       const [preview, setPreview] = useState(null)
-      const [previewError, setPreviewError] = useState('')
+      const [newFolder, setNewFolder] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [progress, setProgress] = useState('')
+      const fileInput = useRef(null)
+      const folderInput = useRef(null)
 
       const reload = useCallback(async () => {
         try {
           setTree(await api('/media/tree'))
-          setError('')
         } catch (cause) {
-          setError(cause.message)
+          toast(cause.message)
+        } finally {
+          setLoading(false)
         }
-      }, [])
+      }, [toast])
 
       useEffect(() => {
         reload()
       }, [reload])
 
-      const upload = async (files) => {
+      const foldersById = useMemo(() => {
+        const map = new Map([['root', { id: 'root', name: '/', parentId: null }]])
+        for (const folder of tree.folders) map.set(folder.id, folder)
+        return map
+      }, [tree])
+
+      const pathOf = (id) => {
+        const parts = []
+        let cursor = foldersById.get(id)
+        let guard = 0
+        while (cursor && guard < 40) {
+          if (cursor.id !== 'root') parts.unshift(cursor.name)
+          cursor = foldersById.get(cursor.parentId)
+          guard += 1
+        }
+        return `/${parts.join('/')}`
+      }
+
+      const ensureFolder = async (parentId, name) => {
+        const existing = tree.folders.find((folder) => folder.parentId === parentId && folder.name === name)
+        if (existing) return existing.id
+        const created = await api('/media/folder', { action: 'create', name, parentId })
+        const folder = created.folder
+        setTree((current) => ({ ...current, folders: [...current.folders, folder] }))
+        return folder.id
+      }
+
+      const uploadFiles = async (files, preserveStructure) => {
         if (!files || files.length === 0) return
         setBusy(true)
-        setError('')
+        setProgress('')
         try {
+          let index = 0
           for (const file of files) {
+            index += 1
+            setProgress(`${index}/${files.length} · ${file.name}`)
+            let targetFolder = folderId
+            const relative = preserveStructure ? String(file.webkitRelativePath || '') : ''
+            if (relative.includes('/')) {
+              const segments = relative.split('/').filter(Boolean)
+              segments.pop()
+              let cursor = 'root'
+              for (const segment of segments) cursor = await ensureFolder(cursor, segment)
+              targetFolder = cursor
+            }
             const base64 = await new Promise((resolve, reject) => {
               const reader = new FileReader()
               reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
-              reader.onerror = () => reject(new Error('read failed'))
+              reader.onerror = () => reject(new Error('读取文件失败'))
               reader.readAsDataURL(file)
             })
-            const result = await api('/media/upload', { name: file.name, mime: file.type, folderId, data: base64 })
-            setNote(result.deduplicated ? `${file.name} 内容已存在，引用 +1` : `${file.name} 已加密入库`)
+            await api('/media/upload', {
+              name: file.name,
+              mime: file.type || 'application/octet-stream',
+              folderId: targetFolder,
+              data: base64,
+            })
           }
-          await reload()
+          toast(`已上传 ${files.length} 个文件`)
         } catch (cause) {
-          setError(cause.message)
+          toast(cause.message)
         } finally {
           setBusy(false)
+          setProgress('')
+          await reload()
         }
       }
 
-      const folderLabel = (id) => {
-        if (id === 'root') return '/'
-        const folder = tree.folders.find((entry) => entry.id === id)
-        return folder ? `/${folder.name}` : '?'
+      const loadPreview = async (item) => {
+        try {
+          const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+          const mime = item.mime || 'application/octet-stream'
+          if (mime.startsWith('image/')) {
+            setPreview({ kind: 'image', item, src: `data:${mime};base64,${body.data}` })
+            return
+          }
+          if (mime.startsWith('text/') || /json|xml|javascript|markdown|csv/.test(mime)) {
+            const text = new TextDecoder().decode(Uint8Array.from(atob(body.data), (c) => c.charCodeAt(0)))
+            setPreview({ kind: 'text', item, text: text.slice(0, 20000) })
+            return
+          }
+          setPreview({ kind: 'other', item })
+        } catch (cause) {
+          toast(cause.message)
+        }
       }
+
+      const download = async (item) => {
+        try {
+          const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+          const bytes = Uint8Array.from(atob(body.data), (c) => c.charCodeAt(0))
+          const url = URL.createObjectURL(new Blob([bytes], { type: item.mime }))
+          const anchor = document.createElement('a')
+          anchor.href = url
+          anchor.download = item.name
+          anchor.click()
+          URL.revokeObjectURL(url)
+        } catch (cause) {
+          toast(cause.message)
+        }
+      }
+
+      const items = tree.items.filter((item) => item.folderId === folderId)
+      const toggleSelect = (id) =>
+        setSelection((current) => (current.includes(id) ? current.filter((value) => value !== id) : [...current, id]))
 
       return h(
         'div',
-        { style: css.card },
-        h('p', { style: css.hint }, 'AES-256-GCM 加密落盘，按内容 HMAC 去重，文件夹是真实树，全局可读。'),
-        error ? h('p', { style: css.error }, error) : null,
-        note ? h('p', { style: css.hint }, note) : null,
-        h(
-          'p',
-          { style: { ...css.hint, marginTop: 6 } },
-          `${tree.usage.items} 项 · ${tree.usage.bytes} 字节 · ${tree.usage.blobs} 个 blob · ${tree.folders.length} 个文件夹`,
-        ),
+        { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         h(
           'div',
-          { style: { ...css.row, marginTop: 10 } },
-          h('input', {
-            style: css.input,
-            placeholder: '新文件夹名',
-            value: folderName,
-            onChange: (event) => setFolderName(event.target.value),
-          }),
+          { style: s.card },
           h(
-            'button',
-            {
-              style: css.button,
-              disabled: busy || folderName.trim().length === 0,
-              onClick: async () => {
-                setBusy(true)
-                try {
-                  await api('/media/folder', { action: 'create', name: folderName.trim(), parentId: 'root' })
-                  setFolderName('')
-                  await reload()
-                } catch (cause) {
-                  setError(cause.message)
-                } finally {
-                  setBusy(false)
-                }
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '媒体库'),
+            h('span', { style: s.chip() }, `${tree.usage.items} 项`),
+            h('span', { style: s.chip() }, bytesLabel(tree.usage.bytes)),
+            h('span', { style: s.chip() }, `${tree.usage.blobs} blob`),
+            h('span', { style: s.spacer }),
+            h(Button, { onClick: () => fileInput.current && fileInput.current.click() }, '上传文件'),
+            h(Button, { onClick: () => folderInput.current && folderInput.current.click() }, '上传文件夹'),
+            h(
+              'input',
+              {
+                ref: fileInput,
+                type: 'file',
+                multiple: true,
+                style: { display: 'none' },
+                onChange: (event) => {
+                  const files = [...(event.target.files || [])]
+                  event.target.value = ''
+                  uploadFiles(files, false)
+                },
               },
-            },
-            '建文件夹',
+            ),
+            h(
+              'input',
+              {
+                ref: folderInput,
+                type: 'file',
+                multiple: true,
+                webkitdirectory: 'true',
+                directory: 'true',
+                style: { display: 'none' },
+                onChange: (event) => {
+                  const files = [...(event.target.files || [])]
+                  event.target.value = ''
+                  uploadFiles(files, true)
+                },
+              },
+            ),
           ),
           h(
-            'select',
-            {
-              style: { ...css.input, flex: '0 0 160px' },
-              value: folderId,
-              onChange: (event) => setFolderId(event.target.value),
-            },
-            h('option', { value: 'root' }, '/（根）'),
-            tree.folders.map((folder) => h('option', { key: folder.id, value: folder.id }, `/${folder.name}`)),
+            'div',
+            { style: { ...s.row, marginBottom: 10 } },
+            h(
+              'select',
+              {
+                style: { ...s.input, minWidth: 180 },
+                value: folderId,
+                onChange: (event) => {
+                  setFolderId(event.target.value)
+                  setSelection([])
+                },
+              },
+              h('option', { value: 'root' }, '/'),
+              tree.folders.map((folder) => h('option', { key: folder.id, value: folder.id }, pathOf(folder.id))),
+            ),
+            h('input', {
+              style: { ...s.input, flex: '0 1 160px' },
+              placeholder: '新建文件夹',
+              value: newFolder,
+              onChange: (event) => setNewFolder(event.target.value),
+            }),
+            h(
+              Button,
+              {
+                disabled: busy || !newFolder.trim(),
+                onClick: async () => {
+                  setBusy(true)
+                  try {
+                    await ensureFolder(folderId, newFolder.trim())
+                    setNewFolder('')
+                    toast('文件夹已创建')
+                  } catch (cause) {
+                    toast(cause.message)
+                  } finally {
+                    setBusy(false)
+                  }
+                },
+              },
+              '创建',
+            ),
+            progress ? h('span', { style: s.meta }, progress) : null,
+            h('span', { style: s.spacer }),
+            selection.length > 0
+              ? h(
+                  Button,
+                  {
+                    kind: 'primary',
+                    onClick: async () => {
+                      setBusy(true)
+                      try {
+                        const chosen = tree.items.filter((item) => selection.includes(item.id))
+                        await attachItemsToComposer(chosen)
+                        toast(`已加入会话输入框（${chosen.length} 个）`)
+                        setSelection([])
+                      } catch (cause) {
+                        toast(cause.message)
+                      } finally {
+                        setBusy(false)
+                      }
+                    },
+                  },
+                  `加入会话（${selection.length}）`,
+                )
+              : null,
+            selection.length > 0
+              ? h(
+                  Button,
+                  {
+                    kind: 'danger',
+                    onClick: async () => {
+                      if (!window.confirm(`删除选中的 ${selection.length} 项？`)) return
+                      setBusy(true)
+                      try {
+                        for (const id of selection) await api('/media/delete', { id })
+                        setSelection([])
+                        await reload()
+                        toast('已删除')
+                      } catch (cause) {
+                        toast(cause.message)
+                      } finally {
+                        setBusy(false)
+                      }
+                    },
+                  },
+                  `删除 ${selection.length} 项`,
+                )
+              : null,
           ),
-          h('input', {
-            type: 'file',
-            multiple: true,
-            style: { fontSize: 12 },
-            onChange: (event) => {
-              upload(event.target.files)
-              event.target.value = ''
-            },
-          }),
-        ),
-        tree.items.length > 0
-          ? h(
-              'table',
-              { style: { ...css.table, marginTop: 10 } },
-              h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', { style: css.th }, '名称'),
-                  h('th', { style: css.th }, '位置'),
-                  h('th', { style: css.th }, '大小'),
-                  h('th', { style: css.th }, ''),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                tree.items.map((item) =>
-                  h(
-                    'tr',
-                    { key: item.id },
-                    h('td', { style: css.td }, item.name),
-                    h('td', { style: css.td }, folderLabel(item.folderId)),
-                    h('td', { style: css.td }, `${item.size} B`),
+          loading
+            ? h('p', { style: s.meta }, '读取中…')
+            : items.length === 0
+              ? h(Empty, { text: '这个位置还没有文件', hint: '上传文件，或上传整个文件夹（会按目录结构创建）' })
+              : h(
+                  'div',
+                  { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 10 } },
+                  items.map((item) =>
                     h(
-                      'td',
-                      { style: { ...css.td, whiteSpace: 'nowrap' } },
-                      h(
-                        'button',
-                        {
-                          style: css.button,
-                          onClick: async () => {
-                            setPreviewError('')
-                            try {
-                              setPreview(await loadPreview(item))
-                            } catch (cause) {
-                              setPreviewError(cause.message)
-                            }
-                          },
+                      'div',
+                      {
+                        key: item.id,
+                        onClick: () => toggleSelect(item.id),
+                        onDoubleClick: () => loadPreview(item),
+                        style: {
+                          border: `1px solid ${selection.includes(item.id) ? t.brand : t.border}`,
+                          background: selection.includes(item.id) ? t.inset : 'transparent',
+                          borderRadius: 10,
+                          padding: 10,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
                         },
-                        '预览',
+                      },
+                      h(
+                        'div',
+                        { style: { fontSize: 20, opacity: 0.7 } },
+                        item.mime && item.mime.startsWith('image/') ? '🖼' : item.mime === 'text/markdown' ? '📝' : '📄',
                       ),
-                      h('span', { style: { width: 6, display: 'inline-block' } }),
-                      h('button', { style: css.button, onClick: () => downloadItem(item) }, '下载'),
-                      h('span', { style: { width: 6, display: 'inline-block' } }),
                       h(
-                        'button',
+                        'div',
                         {
-                          style: css.danger,
-                          onClick: async () => {
-                            if (!window.confirm(`删除 ${item.name}？`)) return
-                            try {
-                              await api('/media/delete', { id: item.id })
-                              await reload()
-                            } catch (cause) {
-                              setError(cause.message)
-                            }
+                          style: {
+                            fontSize: 12,
+                            fontWeight: 500,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
                           },
+                          title: item.name,
                         },
-                        '删除',
+                        item.name,
+                      ),
+                      h('div', { style: { fontSize: 11, color: t.muted } }, bytesLabel(item.size)),
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' } },
+                        h(
+                          Button,
+                          {
+                            style: { height: 24, padding: '0 8px', fontSize: 11 },
+                            onClick: async (event) => {
+                              event.stopPropagation()
+                              try {
+                                await openNativePreview(item)
+                              } catch (cause) {
+                                toast(cause.message)
+                                loadPreview(item)
+                              }
+                            },
+                          },
+                          '预览',
+                        ),
+                        h(
+                          Button,
+                          {
+                            style: { height: 24, padding: '0 8px', fontSize: 11 },
+                            onClick: async (event) => {
+                              event.stopPropagation()
+                              try {
+                                await attachItemsToComposer([item])
+                                toast('已加入会话输入框')
+                              } catch (cause) {
+                                toast(cause.message)
+                              }
+                            },
+                          },
+                          '加入会话',
+                        ),
+                        h(
+                          Button,
+                          {
+                            style: { height: 24, padding: '0 8px', fontSize: 11 },
+                            onClick: (event) => {
+                              event.stopPropagation()
+                              download(item)
+                            },
+                          },
+                          '下载',
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            )
-          : h('p', { style: { ...css.hint, marginTop: 10 } }, '库里还没有文件。'),
-        previewError ? h('p', { style: css.error }, previewError) : null,
+        ),
         preview
           ? h(
               'div',
-              {
-                style: {
-                  marginTop: 12,
-                  padding: 12,
-                  borderRadius: 8,
-                  border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
-                  background: 'var(--dsw-alias-bg-primary, #fff)',
-                },
-              },
+              { style: s.card },
               h(
                 'div',
-                { style: { ...css.row, marginBottom: 8 } },
-                h('strong', { style: { fontSize: 13 } }, preview.name),
-                h('span', { style: css.hint }, preview.mime),
-                h('span', { style: { flex: '1 1 auto' } }),
-                h('button', { style: css.button, onClick: () => setPreview(null) }, '收起'),
+                { style: s.cardHead },
+                h('h3', { style: s.h3 }, preview.item.name),
+                h('span', { style: s.chip() }, preview.item.mime || 'binary'),
+                h('span', { style: s.spacer }),
+                h(Button, { onClick: () => setPreview(null) }, '关闭'),
               ),
               preview.kind === 'image'
                 ? h('img', {
                     src: preview.src,
-                    alt: preview.name,
-                    style: { maxWidth: '100%', maxHeight: 360, display: 'block', borderRadius: 6 },
+                    alt: preview.item.name,
+                    style: { maxWidth: '100%', maxHeight: 420, borderRadius: 8, display: 'block' },
                   })
                 : preview.kind === 'text'
                   ? h(
                       'pre',
                       {
                         style: {
-                          ...css.mono,
                           margin: 0,
-                          maxHeight: 320,
+                          maxHeight: 380,
                           overflow: 'auto',
+                          fontFamily: t.mono,
+                          fontSize: 12,
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
+                          background: t.inset,
+                          padding: 12,
+                          borderRadius: 8,
                         },
                       },
                       preview.text,
                     )
-                  : h('p', { style: css.hint }, `该类型不支持内联预览（${preview.mime}），请下载后查看。`),
+                  : h('p', { style: s.meta }, '此类型暂不支持内联预览，请下载查看。'),
             )
           : null,
       )
@@ -619,345 +1104,289 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------------------- im */
 
-    function ImPanel() {
+    const PLATFORMS = [
+      ['dingtalk', '钉钉'],
+      ['feishu', '飞书'],
+      ['generic', '通用'],
+    ]
+
+    function ImView({ toast }) {
       const [connections, setConnections] = useState([])
       const [messages, setMessages] = useState([])
-      const [error, setError] = useState('')
+      const [loading, setLoading] = useState(true)
       const [draft, setDraft] = useState({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
-      const [text, setText] = useState('')
       const [target, setTarget] = useState('')
+      const [text, setText] = useState('')
       const [busy, setBusy] = useState(false)
-      const [note, setNote] = useState('')
 
       const reload = useCallback(async () => {
         try {
-          const [c, m] = await Promise.all([api('/im/connections'), api('/im/inbox?limit=50')])
+          const [c, m] = await Promise.all([api('/im/connections'), api('/im/inbox?limit=60')])
           setConnections(Array.isArray(c.connections) ? c.connections : [])
           setMessages(Array.isArray(m.messages) ? m.messages : [])
-          setError('')
         } catch (cause) {
-          setError(cause.message)
+          toast(cause.message)
+        } finally {
+          setLoading(false)
         }
-      }, [])
+      }, [toast])
 
       useEffect(() => {
         reload()
       }, [reload])
 
-      const run = async (fn) => {
-        setBusy(true)
-        setError('')
-        try {
-          await fn()
-          await reload()
-        } catch (cause) {
-          setError(cause.message)
-        } finally {
-          setBusy(false)
-        }
-      }
-
       return h(
         'div',
-        { style: css.card },
-        h('p', { style: css.hint }, '出站钉钉/飞书/通用 webhook（自动加签）；入站公开监听带 token 校验，只记录不驱动 Agent。'),
-        error ? h('p', { style: css.error }, error) : null,
-        note ? h('p', { style: css.hint }, note) : null,
-        connections.length > 0
-          ? h(
-              'table',
-              { style: { ...css.table, marginTop: 8 } },
-              h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', { style: css.th }, '平台'),
-                  h('th', { style: css.th }, '标签'),
-                  h('th', { style: css.th }, '入站地址'),
-                  h('th', { style: css.th }, ''),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
+        { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        h(
+          'div',
+          { style: s.card },
+          h(
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '连接'),
+            h('span', { style: s.spacer }),
+            h('span', { style: s.meta }, loading ? '读取中…' : `${connections.length} 个`),
+          ),
+          connections.length === 0
+            ? h(Empty, { text: '还没有 IM 连接', hint: '添加钉钉/飞书自定义机器人，或任意支持 webhook 的服务' })
+            : h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                 connections.map((connection) =>
                   h(
-                    'tr',
-                    { key: connection.id },
-                    h('td', { style: css.td }, connection.platform),
-                    h('td', { style: css.td }, connection.label),
+                    'div',
+                    {
+                      key: connection.id,
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: 10,
+                        borderRadius: 10,
+                        background: t.inset,
+                      },
+                    },
+                    h('span', { style: s.chip() }, connection.platform),
+                    h('span', { style: { fontSize: 13, fontWeight: 500 } }, connection.label),
+                    h('span', { style: s.spacer }),
                     h(
-                      'td',
-                      { style: { ...css.td, ...css.mono, wordBreak: 'break-all' } },
-                      `${location.origin}/chiron-im/inbound?token=${connection.inboundToken}`,
+                      Button,
+                      {
+                        style: { height: 24, padding: '0 8px', fontSize: 11 },
+                        onClick: async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              `${location.origin}/chiron-im/inbound?token=${connection.inboundToken}`,
+                            )
+                            toast('入站地址已复制')
+                          } catch {
+                            toast('复制失败，请手动选择')
+                          }
+                        },
+                      },
+                      '复制入站地址',
                     ),
                     h(
-                      'td',
-                      { style: { ...css.td, whiteSpace: 'nowrap' } },
-                      h('button', { style: css.button, onClick: () => setTarget(connection.id) }, '设为发送目标'),
-                      h('span', { style: { width: 6, display: 'inline-block' } }),
-                      h(
-                        'button',
-                        {
-                          style: css.danger,
-                          onClick: () => {
-                            if (!window.confirm('删除该连接？')) return
-                            run(() => api('/im/connections', { action: 'delete', id: connection.id }))
-                          },
+                      Button,
+                      {
+                        style: { height: 24, padding: '0 8px', fontSize: 11 },
+                        onClick: () => setTarget(connection.id),
+                      },
+                      target === connection.id ? '已选为发送目标' : '设为发送目标',
+                    ),
+                    h(
+                      Button,
+                      {
+                        kind: 'danger',
+                        onClick: async () => {
+                          if (!window.confirm('删除该连接？')) return
+                          try {
+                            await api('/im/connections', { action: 'delete', id: connection.id })
+                            await reload()
+                            toast('已删除')
+                          } catch (cause) {
+                            toast(cause.message)
+                          }
                         },
-                        '删除',
-                      ),
+                      },
+                      '删除',
                     ),
                   ),
                 ),
               ),
-            )
-          : h('p', { style: { ...css.hint, marginTop: 8 } }, '还没有 IM 连接。'),
+          h(
+            'div',
+            { style: { ...s.row, marginTop: 12 } },
+            h(
+              Field,
+              { label: '平台' },
+              h(
+                'select',
+                {
+                  style: { ...s.input, width: '100%' },
+                  value: draft.platform,
+                  onChange: (event) => setDraft({ ...draft, platform: event.target.value }),
+                },
+                PLATFORMS.map(([value, text_]) => h('option', { key: value, value }, text_)),
+              ),
+            ),
+            h(
+              Field,
+              { label: '标签' },
+              h('input', {
+                style: { ...s.input, width: '100%' },
+                value: draft.label,
+                onChange: (event) => setDraft({ ...draft, label: event.target.value }),
+              }),
+            ),
+            h(
+              Field,
+              { label: 'Webhook URL', hint: '钉钉/飞书机器人地址；通用 webhook 填任意 HTTP 端点' },
+              h('input', {
+                style: { ...s.input, width: '100%' },
+                placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=…',
+                value: draft.url,
+                onChange: (event) => setDraft({ ...draft, url: event.target.value }),
+              }),
+            ),
+            h(
+              Field,
+              { label: '加签 secret（可空）' },
+              h('input', {
+                style: { ...s.input, width: '100%' },
+                type: 'password',
+                value: draft.secret,
+                onChange: (event) => setDraft({ ...draft, secret: event.target.value }),
+              }),
+            ),
+            h(
+              Button,
+              {
+                kind: 'primary',
+                disabled: busy || !draft.url.trim(),
+                onClick: async () => {
+                  setBusy(true)
+                  try {
+                    const created = await api('/im/connections', { action: 'create', ...draft })
+                    setTarget(created.connection.id)
+                    setDraft({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
+                    await reload()
+                    toast('连接已添加')
+                  } catch (cause) {
+                    toast(cause.message)
+                  } finally {
+                    setBusy(false)
+                  }
+                },
+              },
+              '添加连接',
+            ),
+          ),
+        ),
         h(
           'div',
-          { style: { ...css.row, marginTop: 10 } },
+          { style: s.card },
+          h('div', { style: s.cardHead }, h('h3', { style: s.h3 }, '发送测试'), h('span', { style: s.meta }, target ? '目标已选' : '先在上方选择发送目标')),
           h(
-            'select',
-            {
-              style: { ...css.input, flex: '0 0 120px' },
-              value: draft.platform,
-              onChange: (event) => setDraft({ ...draft, platform: event.target.value }),
-            },
-            h('option', { value: 'dingtalk' }, '钉钉'),
-            h('option', { value: 'feishu' }, '飞书'),
-            h('option', { value: 'generic' }, '通用'),
-          ),
-          h('input', {
-            style: css.input,
-            placeholder: '标签',
-            value: draft.label,
-            onChange: (event) => setDraft({ ...draft, label: event.target.value }),
-          }),
-          h('input', {
-            style: { ...css.input, flex: '2 1 240px' },
-            placeholder: 'webhook URL',
-            value: draft.url,
-            onChange: (event) => setDraft({ ...draft, url: event.target.value }),
-          }),
-          h('input', {
-            style: css.input,
-            type: 'password',
-            placeholder: '加签 secret（可留空）',
-            value: draft.secret,
-            onChange: (event) => setDraft({ ...draft, secret: event.target.value }),
-          }),
-          h(
-            'label',
-            { style: { ...css.hint, display: 'flex', alignItems: 'center', gap: 4 } },
+            'div',
+            { style: s.row },
             h('input', {
-              type: 'checkbox',
-              checked: draft.autoReply,
-              onChange: (event) => setDraft({ ...draft, autoReply: event.target.checked }),
+              style: { ...s.input, flex: '1 1 280px' },
+              placeholder: '消息内容',
+              value: text,
+              onChange: (event) => setText(event.target.value),
             }),
-            '入站自动回执',
-          ),
-          h(
-            'button',
-            {
-              style: css.primary,
-              disabled: busy || !draft.url.trim(),
-              onClick: () =>
-                run(async () => {
-                  await api('/im/connections', { action: 'create', ...draft })
-                  setDraft({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
-                }),
-            },
-            '添加连接',
+            h(
+              Button,
+              {
+                kind: 'primary',
+                disabled: busy || !text.trim() || !target,
+                onClick: async () => {
+                  setBusy(true)
+                  try {
+                    const result = await api('/im/connections', { action: 'send', id: target, text })
+                    toast(`已发送（HTTP ${result.status}）`)
+                    setText('')
+                  } catch (cause) {
+                    toast(cause.message)
+                  } finally {
+                    setBusy(false)
+                  }
+                },
+              },
+              '发送',
+            ),
           ),
         ),
         h(
           'div',
-          { style: { ...css.row, marginTop: 12 } },
-          h('input', {
-            style: { ...css.input, flex: '2 1 260px' },
-            placeholder: '发一条测试消息',
-            value: text,
-            onChange: (event) => setText(event.target.value),
-          }),
+          { style: s.card },
           h(
-            'button',
-            {
-              style: css.primary,
-              disabled: busy || !text.trim() || !target,
-              onClick: () =>
-                run(async () => {
-                  const result = await api('/im/connections', { action: 'send', id: target, text })
-                  setNote(`已发送（HTTP ${result.status}）`)
-                  setText('')
-                }),
-            },
-            '发送',
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '收件箱'),
+            h('span', { style: s.chip() }, `${messages.length} 条`),
+            h('span', { style: s.spacer }),
+            messages.length > 0
+              ? h(
+                  Button,
+                  {
+                    onClick: async () => {
+                      try {
+                        await api('/im/inbox', { action: 'clear' })
+                        await reload()
+                        toast('已清空')
+                      } catch (cause) {
+                        toast(cause.message)
+                      }
+                    },
+                  },
+                  '清空',
+                )
+              : null,
           ),
-          h('span', { style: css.hint }, target ? '目标已选' : '先选一个连接'),
-        ),
-        h(
-          'div',
-          { style: { marginTop: 12 } },
-          h('p', { style: css.hint }, `收件箱（最近 ${messages.length} 条）`),
-          messages.length > 0
-            ? h(
-                'table',
-                { style: css.table },
-                h(
-                  'tbody',
-                  null,
-                  messages
-                    .slice()
-                    .reverse()
-                    .map((message) =>
-                      h(
-                        'tr',
-                        { key: message.id },
-                        h('td', { style: { ...css.td, ...css.mono, whiteSpace: 'nowrap' } }, message.at.slice(11, 19)),
-                        h('td', { style: css.td }, message.platform),
-                        h('td', { style: css.td }, message.text),
-                      ),
+          messages.length === 0
+            ? h(Empty, { text: '还没有入站消息', hint: '把「复制入站地址」配到平台的事件订阅里，POST JSON 即可' })
+            : h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflow: 'auto' } },
+                messages
+                  .slice()
+                  .reverse()
+                  .map((message) =>
+                    h(
+                      'div',
+                      { key: message.id, style: { display: 'flex', gap: 10, padding: '6px 8px', borderRadius: 8, background: t.inset } },
+                      h('span', { style: { ...s.meta, fontFamily: t.mono, minWidth: 60 } }, message.at.slice(11, 19)),
+                      h('span', { style: s.chip() }, message.platform),
+                      h('span', { style: { fontSize: 12 } }, message.text),
                     ),
-                ),
-              )
-            : h('p', { style: css.hint }, '还没有入站消息。'),
-          messages.length > 0
-            ? h(
-                'button',
-                { style: css.button, onClick: () => run(() => api('/im/inbox', { action: 'clear' })) },
-                '清空收件箱',
-              )
-            : null,
+                  ),
+              ),
         ),
       )
     }
 
-    /* ------------------------------------------------------- composer dock */
+    /* ------------------------------------------------------------------ panel */
 
-    function ChironComposerDock() {
-      const [note, setNote] = useState('')
-      const [busy, setBusy] = useState(false)
-      const [error, setError] = useState('')
-
-      const upload = async (files) => {
-        if (!files || files.length === 0) return
-        setBusy(true)
-        setError('')
-        try {
-          for (const file of files) {
-            const base64 = await new Promise((resolve, reject) => {
-              const reader = new FileReader()
-              reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
-              reader.onerror = () => reject(new Error('read failed'))
-              reader.readAsDataURL(file)
-            })
-            const result = await api('/media/upload', {
-              name: file.name,
-              mime: file.type,
-              folderId: 'root',
-              data: base64,
-            })
-            setNote(result.deduplicated ? `${file.name}：内容已存在，引用 +1` : `${file.name} 已加密入库`)
-          }
-        } catch (cause) {
-          setError(cause.message)
-        } finally {
-          setBusy(false)
-        }
-      }
-
-      const saveSelection = async () => {
-        setError('')
-        const text = String(window.getSelection ? window.getSelection() : '').trim()
-        if (!text) {
-          setError('先在对话里选中一段文字，再点这里保存')
-          return
-        }
-        setBusy(true)
-        try {
-          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-          await saveTextToLibrary(text, `selection-${stamp}.md`)
-          setNote(`已保存 ${text.length} 字到媒体库`)
-        } catch (cause) {
-          setError(cause.message)
-        } finally {
-          setBusy(false)
-        }
-      }
-
-      return h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            flexWrap: 'wrap',
-            padding: '4px 2px',
-            fontSize: 12,
-          },
-        },
-        h('span', { style: { opacity: 0.6 } }, 'Chiron'),
-        h(
-          'button',
-          { type: 'button', style: { ...css.button, padding: '3px 9px', fontSize: 12 }, onClick: () => setOpen(true) },
-          '媒体库',
-        ),
-        h(
-          'label',
-          {
-            style: {
-              ...css.button,
-              padding: '3px 9px',
-              fontSize: 12,
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-            },
-          },
-          busy ? '上传中…' : '上传到媒体库',
-          h('input', {
-            type: 'file',
-            multiple: true,
-            style: { display: 'none' },
-            onChange: (event) => {
-              upload(event.target.files)
-              event.target.value = ''
-            },
-          }),
-        ),
-        h(
-          'button',
-          { type: 'button', style: { ...css.button, padding: '3px 9px', fontSize: 12 }, onClick: saveSelection },
-          '存选中文本',
-        ),
-        error ? h('span', { style: { color: 'var(--dsw-alias-danger-fill, #c0392b)' } }, error) : null,
-        !error && note ? h('span', { style: { opacity: 0.6 } }, note) : null,
-      )
-    }
-
-    /* ------------------------------------------------------ panel + launcher */
-
-    const TABS = [
-      ['credentials', 'Git 凭据', CredentialsPanel],
-      ['media', '媒体库', MediaPanel],
-      ['im', 'IM 机器人', ImPanel],
+    const SECTIONS = [
+      { id: 'credentials', label: 'Git 凭据', hint: '按主机保管 push 凭据', view: CredentialsView },
+      { id: 'media', label: '媒体库', hint: '加密存储与预览', view: MediaView },
+      { id: 'im', label: 'IM 机器人', hint: 'webhook 进出站', view: ImView },
     ]
 
     function ChironPanel({ onClose }) {
       const [status, setStatus] = useState(null)
-      const [error, setError] = useState('')
-      const [tab, setTab] = useState('credentials')
+      const [active, setActive] = useState('credentials')
       const [busy, setBusy] = useState('')
+      const toastMessage = useToast()
 
       const reload = useCallback(async () => {
         try {
           setStatus(await api('/features'))
-          setError('')
         } catch (cause) {
-          setError(cause.message)
+          toastBus.push(cause.message)
         }
       }, [])
 
@@ -973,111 +1402,151 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKey)
       }, [onClose])
 
+      const features = status?.features ?? {}
+      const enabledSections = SECTIONS.filter((section) => features[section.id]?.enabled)
+      const current = enabledSections.find((section) => section.id === active) ?? enabledSections[0]
+      const View = current?.view
+
       const toggle = async (id, enabled) => {
         setBusy(id)
-        setError('')
         try {
           setStatus(await api('/features', { id, enabled }))
+          toastBus.push(`${id} 已${enabled ? '启用' : '关闭'}`)
         } catch (cause) {
-          setError(cause.message)
+          toastBus.push(cause.message)
         } finally {
           setBusy('')
         }
       }
 
-      const features = status?.features ?? {}
-      const activeTab = features[tab]?.enabled ? tab : TABS.find(([id]) => features[id]?.enabled)?.[0]
-      const Panel = TABS.find(([id]) => id === activeTab)?.[2]
+      return h(
+        'div',
+        { style: s.overlay, onClick: (event) => event.target === event.currentTarget && onClose() },
+        h(
+          'div',
+          { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Chiron', style: s.panel },
+          h(
+            'div',
+            { style: s.header },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+              h('span', {
+                style: {
+                  width: 22,
+                  height: 22,
+                  borderRadius: 7,
+                  background: t.brand,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: 12,
+                  color: '#fff',
+                  fontWeight: 700,
+                },
+              }, 'C'),
+              h('span', { style: { fontSize: 14, fontWeight: 600 } }, 'Chiron'),
+            ),
+            h('span', { style: s.meta }, '凭据 · 媒体 · IM'),
+            h('span', { style: s.spacer }),
+            h(Button, { onClick: reload }, '刷新'),
+            h(Button, { onClick: onClose }, '关闭'),
+          ),
+          h(
+            'div',
+            { style: s.rail },
+            SECTIONS.map((section) => {
+              const info = features[section.id]
+              return h(
+                'button',
+                {
+                  key: section.id,
+                  type: 'button',
+                  onClick: () => setActive(section.id),
+                  style: s.railItem(current?.id === section.id),
+                },
+                h('span', { style: { flex: '1 1 auto' } }, section.label),
+                h(Switch, {
+                  checked: Boolean(info?.enabled),
+                  busy: busy === section.id,
+                  onChange: (next) => toggle(section.id, next),
+                }),
+              )
+            }),
+            h('span', { style: { flex: '1 1 auto' } }),
+            h('p', { style: { ...s.meta, padding: '0 8px' } }, '关闭一项会立即释放它的路由与命令'),
+          ),
+          h('div', { style: s.content }, View ? h(View, { toast: (message) => toastBus.push(message) }) : h(Empty, { text: '没有启用的功能' })),
+        ),
+        toastMessage ? h('div', { style: s.toast }, toastMessage) : null,
+      )
+    }
+
+    /* ------------------------------------------------------- composer + seats */
+
+    function ChironComposerDock() {
+      const [busy, setBusy] = useState(false)
+      const input = useRef(null)
+
+      const upload = async (files) => {
+        if (!files || files.length === 0) return
+        setBusy(true)
+        try {
+          for (const file of files) {
+            const base64 = await new Promise((resolve, reject) => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
+              reader.onerror = () => reject(new Error('读取失败'))
+              reader.readAsDataURL(file)
+            })
+            await api('/media/upload', {
+              name: file.name,
+              mime: file.type || 'application/octet-stream',
+              folderId: 'root',
+              data: base64,
+            })
+          }
+          toastBus.push(`已上传 ${files.length} 个文件到媒体库`)
+        } catch (cause) {
+          toastBus.push(cause.message)
+        } finally {
+          setBusy(false)
+        }
+      }
 
       return h(
         'div',
-        {
-          style: {
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0,0,0,0.38)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 2147483000,
-          },
-          onClick: (event) => {
-            if (event.target === event.currentTarget) onClose()
-          },
-        },
+        { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '2px 4px', fontSize: 12 } },
+        h('span', { style: { ...s.meta, fontSize: 11 } }, 'Chiron'),
         h(
-          'div',
+          Button,
+          { style: { height: 24, padding: '0 10px', fontSize: 11 }, onClick: () => setOpen(true) },
+          '媒体库',
+        ),
+        h(
+          'label',
           {
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-label': 'Chiron',
             style: {
-              width: 'min(920px, 94vw)',
-              maxHeight: '86vh',
-              overflow: 'auto',
-              borderRadius: 14,
-              background: 'var(--dsw-alias-bg-primary, #fff)',
-              color: 'var(--dsw-alias-text-primary, inherit)',
-              boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
-              padding: 18,
+              ...s.button,
+              height: 24,
+              padding: '0 10px',
+              fontSize: 11,
+              display: 'inline-flex',
+              alignItems: 'center',
+              cursor: 'pointer',
             },
           },
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
-            h('h2', { style: { margin: 0, fontSize: 17 } }, 'Chiron'),
-            h('span', { style: { ...css.hint, flex: '1 1 auto' } }, '三个子功能可独立启停，关闭会释放其路由、命令与监听'),
-            h('button', { style: css.button, onClick: onClose }, '关闭'),
-          ),
-          error ? h('p', { style: css.error }, error) : null,
-          h(
-            'div',
-            { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 } },
-            TABS.map(([id, label]) =>
-              h(
-                'div',
-                {
-                  key: id,
-                  style: {
-                    ...css.card,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '8px 12px',
-                    opacity: features[id]?.enabled ? 1 : 0.72,
-                  },
-                },
-                h('span', { style: { fontSize: 13, fontWeight: 600 } }, label),
-                h(Toggle, { enabled: Boolean(features[id]?.enabled), busy: busy === id, onChange: (next) => toggle(id, next) }),
-              ),
-            ),
-          ),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.1))', marginBottom: 12 } },
-            TABS.map(([id, label]) =>
-              h(
-                'button',
-                {
-                  key: id,
-                  onClick: () => setTab(id),
-                  disabled: !features[id]?.enabled,
-                  style: {
-                    padding: '7px 12px',
-                    fontSize: 13,
-                    border: 'none',
-                    borderBottom: id === activeTab ? '2px solid var(--dsw-alias-accent-fill, #247bbf)' : '2px solid transparent',
-                    background: 'transparent',
-                    color: 'inherit',
-                    cursor: features[id]?.enabled ? 'pointer' : 'not-allowed',
-                    opacity: features[id]?.enabled ? 1 : 0.45,
-                  },
-                },
-                label,
-              ),
-            ),
-          ),
-          Panel ? h(Panel) : h('p', { style: css.hint }, '没有已启用的功能。先打开上面的开关。'),
+          busy ? '上传中…' : '上传',
+          h('input', {
+            ref: input,
+            type: 'file',
+            multiple: true,
+            style: { display: 'none' },
+            onChange: (event) => {
+              upload([...(event.target.files || [])])
+              event.target.value = ''
+            },
+          }),
         ),
       )
     }
@@ -1099,23 +1568,33 @@ window.__ModuleLoader__.load({
           style: {
             display: 'flex',
             alignItems: 'center',
+            justifyContent: wide ? 'flex-start' : 'center',
             gap: 8,
-            padding: wide ? '6px 10px' : '6px',
-            fontSize: 13,
-            borderRadius: 8,
-            border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
+            height: 30,
+            padding: wide ? '0 10px' : 0,
+            width: wide ? '100%' : 30,
+            fontSize: 12,
+            color: t.text,
             background: 'transparent',
-            color: 'inherit',
+            border: `1px solid ${t.border}`,
+            borderRadius: 8,
             cursor: 'pointer',
-            width: wide ? '100%' : 'auto',
           },
         },
-        h(
-          'svg',
-          { width: 16, height: 16, viewBox: '0 0 24 24', 'aria-hidden': 'true' },
-          h('circle', { cx: 12, cy: 12, r: 9, fill: 'none', stroke: 'currentColor', strokeWidth: 2 }),
-          h('path', { d: 'M12 7v10M7 12h10', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' }),
-        ),
+        h('span', {
+          style: {
+            width: 16,
+            height: 16,
+            borderRadius: 5,
+            background: t.brand,
+            color: '#fff',
+            fontSize: 10,
+            fontWeight: 700,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+        }, 'C'),
         wide ? h('span', null, 'Chiron') : null,
       )
     }
@@ -1124,11 +1603,110 @@ window.__ModuleLoader__.load({
       return h(ChironPanel, { onClose: () => setOpen(false) })
     }
 
-    /* -------------------------------------------------------------- register */
+    /* --------------------------------------------- selection + answer actions */
+
+    const TEXT_CAPTURE_ID = 'chiron-media-capture'
+
+    function ChironTextView({ dismiss, readText, clearSelection }) {
+      const [busy, setBusy] = useState(false)
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: 6,
+            borderRadius: 10,
+            background: t.surface,
+            border: `1px solid ${t.border}`,
+            boxShadow: '0 10px 28px rgba(0,0,0,0.24)',
+          },
+        },
+        h(
+          Button,
+          {
+            kind: 'primary',
+            style: { height: 26, fontSize: 12 },
+            disabled: busy,
+            onClick: async () => {
+              const text = typeof readText === 'function' ? readText() : null
+              if (!text || !text.trim()) {
+                toastBus.push('没有可保存的选中文本')
+                return
+              }
+              setBusy(true)
+              try {
+                const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+                await saveTextToLibrary(text, `selection-${stamp}.md`)
+                toastBus.push(`已保存 ${text.length} 字到媒体库`)
+                clearSelection?.()
+                dismiss?.()
+              } catch (cause) {
+                toastBus.push(cause.message)
+              } finally {
+                setBusy(false)
+              }
+            },
+          },
+          busy ? '保存中…' : '保存到媒体库',
+        ),
+        h(Button, { style: { height: 26, fontSize: 12 }, onClick: () => dismiss?.() }, '取消'),
+      )
+    }
+
+    function ChironSaveAnswer({ messageId, useChat }) {
+      const [busy, setBusy] = useState(false)
+      return h(
+        'button',
+        {
+          type: 'button',
+          title: '保存整段回答到媒体库',
+          'aria-label': '保存整段回答到媒体库',
+          disabled: busy,
+          onClick: async () => {
+            setBusy(true)
+            try {
+              const text = answerTextFor(useChat, messageId)
+              if (!text || !text.trim()) {
+                toastBus.push('没有读到这段回答的正文')
+                return
+              }
+              const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+              await saveTextToLibrary(text, `answer-${stamp}.md`)
+              toastBus.push(`已回答保存到媒体库（${text.length} 字）`)
+            } catch (cause) {
+              toastBus.push(cause.message)
+            } finally {
+              setBusy(false)
+            }
+          },
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: 24,
+            height: 24,
+            padding: 0,
+            background: 'transparent',
+            border: 'none',
+            borderRadius: 6,
+            color: 'inherit',
+            opacity: busy ? 0.5 : 0.75,
+            cursor: 'pointer',
+            fontSize: 11,
+          },
+        },
+        '存',
+      )
+    }
+
+    /* ---------------------------------------------------------------- register */
 
     return {
       inject: ['slots'],
       apply(ctx) {
+        activeCtx = ctx
         const registered = []
         const failures = []
 
@@ -1136,7 +1714,7 @@ window.__ModuleLoader__.load({
           try {
             ctx.slots.inject(slot, () => {
               const dispose = ctx.slots.register({ name: slot, ...options }, component)
-              registered.push(options.id)
+              registered.push(options.id ?? options.key ?? slot)
               return dispose
             })
           } catch (error) {
@@ -1148,6 +1726,32 @@ window.__ModuleLoader__.load({
         tryRegister('sidebar.footer.action', { id: 'dsh-chiron-launcher', order: 40, label: 'Chiron' }, ChironLauncher)
         tryRegister('settings.section', { id: 'dsh-chiron', order: 60, label: 'Chiron' }, ChironSettingsSection)
         tryRegister('conversation.composer.dock', { id: 'dsh-chiron-media-dock', order: 50 }, ChironComposerDock)
+        tryRegister(
+          'conversation.chat.assistant-actions',
+          { id: 'chiron-save-answer', order: 5 },
+          ChironSaveAnswer,
+        )
+        tryRegister('conversation.chat.text-interaction', { key: TEXT_CAPTURE_ID }, ChironTextView)
+
+        try {
+          const uiConversation = svc('uiConversation')
+          if (uiConversation?.interactions?.register) {
+            uiConversation.interactions.register({
+              id: TEXT_CAPTURE_ID,
+              onInteraction(request) {
+                if (request.trigger !== 'contextmenu' || !request.hasSelection) return
+                const text = request.readText()
+                if (text === null || text.trim() === '') return
+                request.open()
+              },
+            })
+            registered.push('text-interaction:' + TEXT_CAPTURE_ID)
+          } else {
+            failures.push('text-interaction: uiConversation service unavailable')
+          }
+        } catch (error) {
+          failures.push(`text-interaction: ${error && error.message ? error.message : String(error)}`)
+        }
 
         try {
           void fetch(`${API}/client-hello`, {
@@ -1162,7 +1766,7 @@ window.__ModuleLoader__.load({
             credentials: 'same-origin',
           }).catch(() => {})
         } catch {
-          /* the beacon is diagnostic only */
+          /* diagnostics only */
         }
       },
     }
