@@ -669,12 +669,13 @@ export function createImFeature(ctx) {
         fetch: async () => {
           const agents = ctx.get('agents')
           const list = typeof agents?.list === 'function' ? agents.list() : []
-          return json({
-            agents: list.map((agent) => ({
-              id: String(agent?.session?.id ?? agent?.id ?? ''),
+          const mapped = list
+            .map((agent) => ({
+              id: String(agent?.session?.id ?? agent?.sessionId ?? agent?.id ?? ''),
               cwd: agent?.session?.header?.cwd ?? agent?.session?.cwd ?? null,
-            })),
-          })
+            }))
+            .filter((agent) => agent.id)
+          return json({ agents: mapped, count: list.length })
         },
       },
       {

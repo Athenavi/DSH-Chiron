@@ -1819,6 +1819,7 @@ window.__ModuleLoader__.load({
       const [connections, setConnections] = useState([])
       const [sessions, setSessions] = useState([])
       const [bindCode, setBindCode] = useState(null)
+      const [sessionCount, setSessionCount] = useState(0)
       const [messages, setMessages] = useState([])
       const [loading, setLoading] = useState(true)
       const [draft, setDraft] = useState({ platform: 'dingtalk', label: '', url: '', secret: '', autoReply: false })
@@ -1909,15 +1910,20 @@ window.__ModuleLoader__.load({
                         style: { height: 24, padding: '0 8px', fontSize: 11 },
                         title: '生成 10 分钟有效的一次性绑定码，在聊天里发 /bind 123456 即可绑定',
                         onClick: async () => {
-                          if (!connection.sessionId) {
-                            toast('先在左侧下拉里选择一个会话，再生成绑定码')
+                          const target = connection.sessionId || sessions[0]?.id || ''
+                          if (!target) {
+                            toast(
+                              sessionCount > 0
+                                ? '这个连接还没有绑定到会话：先在下拉里选一个（列表里有会话但都没选中）'
+                                : '当前没有运行中的会话：先在 DSH 里打开一个会话，再回来生成绑定码',
+                            )
                             return
                           }
                           try {
                             const issued = await api('/im/connections', {
                               action: 'bind-code',
                               id: connection.id,
-                              sessionId: connection.sessionId,
+                              sessionId: target,
                             })
                             setBindCode({ id: connection.id, code: issued.code })
                             toast(`绑定码 ${issued.code}（10 分钟内有效）`)

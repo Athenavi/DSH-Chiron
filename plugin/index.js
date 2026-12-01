@@ -24,7 +24,17 @@ import { createImFeature } from './host/features/im.js'
 import { createPersonasFeature, primePersonas } from './host/features/personas.js'
 
 export const name = 'chiron'
-export const inject = ['connection', 'commands', 'credentials', 'webServer', 'tools']
+export const inject = [
+  'connection',
+  'commands',
+  'credentials',
+  'webServer',
+  'tools',
+  'agents',
+  'systemPrompt',
+  'workingDirectory',
+  'sessions',
+]
 
 const FEATURES = {
   personas: { label: '人格', create: createPersonasFeature },
@@ -277,8 +287,7 @@ export function apply(ctx) {
     try {
       const tools = ctx.get('tools')
       if (tools && typeof tools.schemas === 'function') {
-        diag.toolSchemas = (tools.schemas() ?? []).map((schema) => schema.name ?? schema.id ?? '?')
-      }
+        diag.toolSchemas = (tools.schemas() ?? []).map((schema) => schema.name ?? schema.id ?? '?')      }
     } catch (error) {
       diag.toolSchemasError = String(error?.message ?? error)
     }
@@ -299,6 +308,15 @@ export function apply(ctx) {
         }
         collect(graph)
         diag.clientModuleIds = [...new Set(ids)]
+  try {
+    const agentsService = ctx.get('agents')
+    const live = typeof agentsService?.list === 'function' ? agentsService.list() : []
+    diag.agentsCount = live.length
+    diag.hasAgentsService = Boolean(agentsService)
+    diag.hasSystemPrompt = Boolean(ctx.get('systemPrompt'))
+  } catch (error) {
+    diag.serviceProbeError = String(error?.message ?? error)
+  }
         diag.selfPresent = ids.includes('dsh-chiron')
       } else {
         diag.clientModules = 'missing'
