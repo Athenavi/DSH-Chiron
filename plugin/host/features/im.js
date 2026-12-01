@@ -15,6 +15,7 @@
  */
 
 import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { homeDir, readJson, writeJson, ids } from '../store.js'
@@ -280,6 +281,35 @@ function connectionDefaultCwd(ctx) {
   const agents = ctx.get('agents')
   const first = typeof agents?.list === 'function' ? agents.list()[0] : undefined
   return first?.session?.header?.cwd ?? first?.session?.cwd ?? null
+}
+/** Appends one line per connection action so a failed bind is inspectable. */
+async function logConnectionAttempt(ctx, body, response) {
+  try {
+    let detail = null
+    try {
+      const text = await response.clone().text()
+      detail = text.slice(0, 300)
+    } catch {
+      detail = null
+    }
+    const agentsService = ctx.get('agents')
+    const live = typeof agentsService?.list === 'function' ? agentsService.list() : []
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      action: body?.action ?? null,
+      id: body?.id ?? null,
+      sessionId: body?.sessionId ?? null,
+      status: response?.status ?? null,
+      detail,
+      agentsCount: live.length,
+      agentIds: live.slice(0, 3).map((agent) => agent?.id ?? agent?.session?.id ?? null),
+      hasAgentLoop: Boolean(ctx.get('agentLoop')?.create),
+    })
+    await fs.mkdir(path.join(homeDir(), 'im'), { recursive: true });
+    await fs.appendFile(path.join(homeDir(), 'im', 'bind-log.jsonl'), `${line}\n`, 'utf8')
+  } catch {
+    /* logging must never break the action */
+  }
 }
 async function connectionsHave(id) {
   const connections = await readConnections()
@@ -652,42 +682,46 @@ export function createImFeature(ctx) {
           }
           const body = await readBody(request)
           const action = String(body?.action ?? 'create')
-          if (action === 'create') return createConnection(ctx, body)
-          if (action === 'delete') return deleteConnection(ctx, body)
-          if (action === 'bind') {
-            const target = String(body?.sessionId ?? '')
-            const connections = await readConnections()
-            const index = connections.findIndex((entry) => entry.id === String(body?.id ?? ''))
-            if (index < 0) return fail('unknown connection', 404)
-            if (target && !ctx.get('agents')?.get?.(target)) return fail('session is not running', 409)
-            connections[index] = { ...connections[index], sessionId: target || null }
-            await writeConnections(connections)
-            return json({ connection: publicView(connections[index]) })
-          }
-          if (action === 'create-session') {
-            const id = String(body?.id ?? '')
-            if (!(await connectionsHave(id))) return fail('unknown connection', 404)
-            const created = await createSessionForConnection(ctx, id, body?.cwd)
-            if (created.error) return fail(created.error, 502)
-            return json({ sessionId: created.sessionId, cwd: created.cwd })
-          }
-          if (action === 'bind-code') {
-            let target = String(body?.sessionId ?? '')
-            const id = String(body?.id ?? '')
-            if (!(await connectionsHave(id))) return fail('unknown connection', 404)
-            if (!target) {
-              // No running session: create one so the operator is never stuck.
+          const response = await (async () => {
+            if (action === 'create') return createConnection(ctx, body)
+            if (action === 'delete') return deleteConnection(ctx, body)
+            if (action === 'bind') {
+              const target = String(body?.sessionId ?? '')
+              const connections = await readConnections()
+              const index = connections.findIndex((entry) => entry.id === String(body?.id ?? ''))
+              if (index < 0) return fail(`unknown connection ${String(body?.id ?? '')}`, 404)
+              if (target && !ctx.get('agents')?.get?.(target)) return fail('session is not running', 409)
+              connections[index] = { ...connections[index], sessionId: target || null }
+              await writeConnections(connections)
+              return json({ connection: publicView(connections[index]) })
+            }
+            if (action === 'create-session') {
+              const id = String(body?.id ?? '')
+              if (!(await connectionsHave(id))) return fail(`unknown connection ${id}`, 404)
               const created = await createSessionForConnection(ctx, id, body?.cwd)
               if (created.error) return fail(created.error, 502)
-              target = created.sessionId
-            } else if (!ctx.get('agents')?.get?.(target)) {
-              return fail('session is not running', 409)
+              return json({ sessionId: created.sessionId, cwd: created.cwd })
             }
-            const issued = issueBindCode(id, target)
-            return json({ ...issued, sessionId: target, hint: 'send /bind <code> in the chat to bind it' })
-          }
-          if (action === 'send') return send(body)
-          return fail(`unknown action: ${action}`)
+            if (action === 'bind-code') {
+              let target = String(body?.sessionId ?? '')
+              const id = String(body?.id ?? '')
+              if (!(await connectionsHave(id))) return fail(`unknown connection ${id}`, 404)
+              if (!target) {
+                // No running session: create one so the operator is never stuck.
+                const created = await createSessionForConnection(ctx, id, body?.cwd)
+                if (created.error) return fail(created.error, 502)
+                target = created.sessionId
+              } else if (!ctx.get('agents')?.get?.(target)) {
+                return fail('session is not running', 409)
+              }
+              const issued = issueBindCode(id, target)
+              return json({ ...issued, sessionId: target, hint: 'send /bind <code> in the chat to bind it' })
+            }
+            if (action === 'send') return send(body)
+            return fail(`unknown action: ${action}`)
+          })()
+          void logConnectionAttempt(ctx, body, response)
+          return response
         },
       },
       {
