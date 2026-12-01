@@ -249,6 +249,38 @@ function withinRate(key) {
   return true
 }
 
+/** Creates a fresh session for an IM chat when none is running. */
+async function createSessionForConnection(ctx, connectionId, requestedCwd) {
+  const loop = ctx.get('agentLoop')
+  if (!loop || typeof loop.create !== 'function') return { error: 'agentLoop service is unavailable' }
+  const workingDirectory = ctx.get('workingDirectory')
+  const cwd = String(
+    requestedCwd ||
+      connectionDefaultCwd(ctx) ||
+      workingDirectory?.defaultDirectory ||
+      process.cwd(),
+  )
+  const sessionId = `session-${crypto.randomUUID()}`
+  try {
+    await loop.create(sessionId, {}, { cwd })
+  } catch (error) {
+    return { error: `session creation failed: ${error?.message ?? error}` }
+  }
+  // Bind right away so the very next message is answered by this session.
+  const connections = await readConnections()
+  const index = connections.findIndex((entry) => entry.id === connectionId)
+  if (index >= 0) {
+    connections[index] = { ...connections[index], sessionId }
+    await writeConnections(connections)
+  }
+  return { sessionId, cwd }
+}
+
+function connectionDefaultCwd(ctx) {
+  const agents = ctx.get('agents')
+  const first = typeof agents?.list === 'function' ? agents.list()[0] : undefined
+  return first?.session?.header?.cwd ?? first?.session?.cwd ?? null
+}
 async function connectionsHave(id) {
   const connections = await readConnections()
   return connections.some((entry) => entry.id === id)
@@ -632,13 +664,27 @@ export function createImFeature(ctx) {
             await writeConnections(connections)
             return json({ connection: publicView(connections[index]) })
           }
+          if (action === 'create-session') {
+            const id = String(body?.id ?? '')
+            if (!(await connectionsHave(id))) return fail('unknown connection', 404)
+            const created = await createSessionForConnection(ctx, id, body?.cwd)
+            if (created.error) return fail(created.error, 502)
+            return json({ sessionId: created.sessionId, cwd: created.cwd })
+          }
           if (action === 'bind-code') {
-            const target = String(body?.sessionId ?? '')
-            if (!target) return fail('sessionId is required')
-            if (!ctx.get('agents')?.get?.(target)) return fail('session is not running', 409)
-            if (!connectionsHave(String(body?.id ?? ''))) return fail('unknown connection', 404)
-            const issued = issueBindCode(String(body?.id ?? ''), target)
-            return json({ ...issued, hint: 'send /bind <code> in the chat to bind it' })
+            let target = String(body?.sessionId ?? '')
+            const id = String(body?.id ?? '')
+            if (!(await connectionsHave(id))) return fail('unknown connection', 404)
+            if (!target) {
+              // No running session: create one so the operator is never stuck.
+              const created = await createSessionForConnection(ctx, id, body?.cwd)
+              if (created.error) return fail(created.error, 502)
+              target = created.sessionId
+            } else if (!ctx.get('agents')?.get?.(target)) {
+              return fail('session is not running', 409)
+            }
+            const issued = issueBindCode(id, target)
+            return json({ ...issued, sessionId: target, hint: 'send /bind <code> in the chat to bind it' })
           }
           if (action === 'send') return send(body)
           return fail(`unknown action: ${action}`)

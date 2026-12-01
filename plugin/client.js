@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.8.0'
+    const REVISION = '2.9.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -1910,21 +1910,15 @@ window.__ModuleLoader__.load({
                         style: { height: 24, padding: '0 8px', fontSize: 11 },
                         title: '生成 10 分钟有效的一次性绑定码，在聊天里发 /bind 123456 即可绑定',
                         onClick: async () => {
-                          const target = connection.sessionId || sessions[0]?.id || ''
-                          if (!target) {
-                            toast(
-                              sessionCount > 0
-                                ? '这个连接还没有绑定到会话：先在下拉里选一个（列表里有会话但都没选中）'
-                                : '当前没有运行中的会话：先在 DSH 里打开一个会话，再回来生成绑定码',
-                            )
-                            return
-                          }
                           try {
+                            // The Host creates a session when none is running, so this
+                            // button works from a cold start.
                             const issued = await api('/im/connections', {
                               action: 'bind-code',
                               id: connection.id,
-                              sessionId: target,
+                              sessionId: connection.sessionId || sessions[0]?.id || '',
                             })
+                            await reload()
                             setBindCode({ id: connection.id, code: issued.code })
                             toast(`绑定码 ${issued.code}（10 分钟内有效）`)
                           } catch (cause) {
@@ -1933,6 +1927,23 @@ window.__ModuleLoader__.load({
                         },
                       },
                       bindCode?.id === connection.id ? bindCode.code : '绑定码',
+                    ),
+                    h(
+                      Button,
+                      {
+                        style: { height: 24, padding: '0 8px', fontSize: 11 },
+                        title: '服务器上新建一个会话并绑定到本连接（没有运行中的会话时用）',
+                        onClick: async () => {
+                          try {
+                            const created = await api('/im/connections', { action: 'create-session', id: connection.id })
+                            await reload()
+                            toast(`已新建会话 ${String(created.sessionId).slice(0, 12)} 并绑定`)
+                          } catch (cause) {
+                            toast(cause.message)
+                          }
+                        },
+                      },
+                      '新建会话',
                     ),
                     h(
                       Button,

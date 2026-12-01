@@ -31,6 +31,7 @@ export const inject = [
   'webServer',
   'tools',
   'agents',
+  'agentLoop',
   'systemPrompt',
   'workingDirectory',
   'sessions',
@@ -312,6 +313,20 @@ export function apply(ctx) {
     const agentsService = ctx.get('agents')
     const live = typeof agentsService?.list === 'function' ? agentsService.list() : []
     diag.agentsCount = live.length
+    diag.agentShapes = live.slice(0, 2).map((agent) => {
+      const keys = agent && typeof agent === 'object' ? Object.keys(agent) : []
+      const session = agent?.session
+      return {
+        keys,
+        sessionKeys: session && typeof session === 'object' ? Object.keys(session) : [],
+        idCandidates: {
+          id: agent?.id ?? null,
+          sessionId: agent?.sessionId ?? null,
+          sessionIdField: session?.id ?? null,
+          headerId: session?.header?.id ?? null,
+        },
+      }
+    })
     diag.hasAgentsService = Boolean(agentsService)
     diag.hasSystemPrompt = Boolean(ctx.get('systemPrompt'))
   } catch (error) {

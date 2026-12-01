@@ -67,6 +67,13 @@ const ctx = {
     return () => ctx.events.delete(name)
   },
   agentCalls: [],
+  createdSessions: [],
+  agentLoop: {
+    create: async (id, options, meta) => {
+      ctx.createdSessions.push({ id, meta })
+      return { id, session: { id, header: { cwd: meta?.cwd ?? null } } }
+    },
+  },
   agents: {
     list: () => [{ session: { id: 's1', cwd: '/repo' } }],
     get: (id) =>
@@ -395,6 +402,11 @@ globalThis.fetch = originalFetch
 const codeResult = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 's1' } })
 check(/^\d{6}$/.test(codeResult.body.code ?? ''), 'bind code issued as six digits')
 check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: 'dead' } })).status === 409, 'bind code refused for a dead session')
+const autoCreated = await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'bind-code', id: bridgeId, sessionId: '' } })
+check(/^\d{6}$/.test(autoCreated.body.code ?? ''), 'bind code auto-creates a session when none is selected')
+check(String(autoCreated.body.sessionId ?? '').startsWith('session-'), 'auto-created session id is returned')
+check(ctx.createdSessions.length === 1, 'agentLoop.create was called once for the auto-created session')
+check(typeof ctx.createdSessions[0]?.meta?.cwd === 'string', 'auto-created session carries a cwd')
 
 const badCode = await inbound(bridgeToken, { text: '/bind 000000', chatId: 'chat-a' })
 check(/无效|过期/.test(badCode.body.command ?? ''), 'wrong bind code is rejected')
