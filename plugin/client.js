@@ -1,10 +1,16 @@
 /**
  * dsh-chiron — Client half.
  *
- * One Settings page, three independently switchable features. Every call goes to
- * `/api/chiron/...`, which the connection layer authenticates before dispatch.
- * Turning a feature off disposes its routes on the Host, so the panel disappears
- * and its endpoints stop existing in the same click.
+ * Entry points (each registered independently so one failing seat cannot hide
+ * the others):
+ *   1. `shell.overlay`      — the Chiron panel itself (full-screen dialog)
+ *   2. `sidebar.footer.action` — the button that opens it
+ *   3. `settings.section`   — the same panel inside Settings
+ *
+ * The panel talks to `/api/chiron/...`; the connection layer authenticates the
+ * call, so no token handling lives here. A one-shot beacon records whether this
+ * module actually ran in the browser, which is the only way to tell "not
+ * delivered" from "rendered nothing" without browser control.
  */
 
 window.__ModuleLoader__.load({
@@ -15,18 +21,41 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useState } = React
 
     const API = '/api/chiron'
+    const REVISION = '1.1.0'
+
+    /* ------------------------------------------------------------ open state */
+
+    let open = false
+    const listeners = new Set()
+    const setOpen = (next) => {
+      open = next
+      for (const listener of [...listeners]) {
+        try {
+          listener()
+        } catch {
+          /* a listener must not break the others */
+        }
+      }
+    }
+    const useOpen = () => {
+      const [, force] = useState(0)
+      useEffect(() => {
+        const listener = () => force((value) => value + 1)
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      }, [])
+      return open
+    }
+
+    /* ----------------------------------------------------------------- utils */
 
     const css = {
-      page: { display: 'flex', flexDirection: 'column', gap: 18, padding: '4px 2px' },
       card: {
         border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
         borderRadius: 10,
         padding: 14,
         background: 'var(--dsw-alias-bg-secondary, rgba(0,0,0,0.02))',
       },
-      head: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 },
-      title: { margin: 0, fontSize: 14, fontWeight: 600 },
-      sub: { margin: '0 0 10px', fontSize: 12, opacity: 0.66, lineHeight: 1.6 },
       row: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
       input: {
         flex: '1 1 140px',
@@ -97,8 +126,8 @@ window.__ModuleLoader__.load({
         {
           onClick: () => onChange(!enabled),
           disabled: Boolean(busy),
-          'aria-checked': enabled ? 'true' : 'false',
           role: 'switch',
+          'aria-checked': enabled ? 'true' : 'false',
           style: {
             width: 42,
             height: 22,
@@ -166,14 +195,13 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: css.card },
-        h('h3', { style: css.title }, 'Git 凭据'),
-        h('p', { style: css.sub }, '按主机保管 push 凭据；密钥进 Harness 凭据库，列表只显示是否已配置与指纹。模型无法读取或写入。'),
+        h('p', { style: css.hint }, '按主机保管 push 凭据；密钥进 Harness 凭据库，列表只显示是否已配置与指纹。模型无法读取或写入。'),
         error ? h('p', { style: css.error }, error) : null,
         note ? h('p', { style: css.hint }, note) : null,
         entries.length > 0
           ? h(
               'table',
-              { style: css.table },
+              { style: { ...css.table, marginTop: 8 } },
               h(
                 'thead',
                 null,
@@ -264,7 +292,7 @@ window.__ModuleLoader__.load({
                 ),
               ),
             )
-          : h('p', { style: css.hint }, '还没有凭据。'),
+          : h('p', { style: { ...css.hint, marginTop: 8 } }, '还没有凭据。'),
         h(
           'div',
           { style: { ...css.row, marginTop: 12 } },
@@ -282,8 +310,8 @@ window.__ModuleLoader__.load({
               onChange: (event) => setDraft({ ...draft, kind: event.target.value }),
             },
             h('option', { value: 'https-token' }, 'HTTPS token'),
-            h('option', { value: 'https-basic' }, 'HTTPS user + password'),
-            h('option', { value: 'ssh-key' }, 'SSH key'),
+            h('option', { value: 'https-basic' }, 'HTTPS 用户名 + 密码'),
+            h('option', { value: 'ssh-key' }, 'SSH 私钥'),
           ),
           draft.kind === 'https-basic'
             ? h('input', {
@@ -365,13 +393,8 @@ window.__ModuleLoader__.load({
               reader.onerror = () => reject(new Error('read failed'))
               reader.readAsDataURL(file)
             })
-            const result = await api('/media/upload', {
-              name: file.name,
-              mime: file.type,
-              folderId,
-              data: base64,
-            })
-            setNote(result.deduplicated ? `${file.name} 已存在相同内容，引用 +1` : `${file.name} 已加密入库`)
+            const result = await api('/media/upload', { name: file.name, mime: file.type, folderId, data: base64 })
+            setNote(result.deduplicated ? `${file.name} 内容已存在，引用 +1` : `${file.name} 已加密入库`)
           }
           await reload()
         } catch (cause) {
@@ -390,17 +413,12 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: css.card },
-        h('h3', { style: css.title }, '媒体库'),
-        h(
-          'p',
-          { style: css.sub },
-          '内容以 AES-256-GCM 加密落盘，按内容 HMAC 去重（不是裸哈希，无法被外部比对），文件夹是真实树。作用域全局：任意会话都可读。',
-        ),
+        h('p', { style: css.hint }, 'AES-256-GCM 加密落盘，按内容 HMAC 去重，文件夹是真实树，全局可读。'),
         error ? h('p', { style: css.error }, error) : null,
         note ? h('p', { style: css.hint }, note) : null,
         h(
           'p',
-          { style: css.hint },
+          { style: { ...css.hint, marginTop: 6 } },
           `${tree.usage.items} 项 · ${tree.usage.bytes} 字节 · ${tree.usage.blobs} 个 blob · ${tree.folders.length} 个文件夹`,
         ),
         h(
@@ -551,18 +569,13 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: css.card },
-        h('h3', { style: css.title }, 'IM 机器人'),
-        h(
-          'p',
-          { style: css.sub },
-          '出站：钉钉 / 飞书 / 通用 webhook（自动加签）。入站：第三方平台 POST 到公开监听地址，带 token 校验；只记录消息，不能驱动 Agent。',
-        ),
+        h('p', { style: css.hint }, '出站钉钉/飞书/通用 webhook（自动加签）；入站公开监听带 token 校验，只记录不驱动 Agent。'),
         error ? h('p', { style: css.error }, error) : null,
         note ? h('p', { style: css.hint }, note) : null,
         connections.length > 0
           ? h(
               'table',
-              { style: css.table },
+              { style: { ...css.table, marginTop: 8 } },
               h(
                 'thead',
                 null,
@@ -586,17 +599,13 @@ window.__ModuleLoader__.load({
                     h('td', { style: css.td }, connection.label),
                     h(
                       'td',
-                      { style: { ...css.td, ...css.mono } },
+                      { style: { ...css.td, ...css.mono, wordBreak: 'break-all' } },
                       `${location.origin}/chiron-im/inbound?token=${connection.inboundToken}`,
                     ),
                     h(
                       'td',
                       { style: { ...css.td, whiteSpace: 'nowrap' } },
-                      h(
-                        'button',
-                        { style: css.button, onClick: () => setTarget(connection.id) },
-                        '选为发送目标',
-                      ),
+                      h('button', { style: css.button, onClick: () => setTarget(connection.id) }, '设为发送目标'),
                       h('span', { style: { width: 6, display: 'inline-block' } }),
                       h(
                         'button',
@@ -614,7 +623,7 @@ window.__ModuleLoader__.load({
                 ),
               ),
             )
-          : h('p', { style: css.hint }, '还没有 IM 连接。'),
+          : h('p', { style: { ...css.hint, marginTop: 8 } }, '还没有 IM 连接。'),
         h(
           'div',
           { style: { ...css.row, marginTop: 10 } },
@@ -726,10 +735,7 @@ window.__ModuleLoader__.load({
           messages.length > 0
             ? h(
                 'button',
-                {
-                  style: css.button,
-                  onClick: () => run(() => api('/im/inbox', { action: 'clear' })),
-                },
+                { style: css.button, onClick: () => run(() => api('/im/inbox', { action: 'clear' })) },
                 '清空收件箱',
               )
             : null,
@@ -737,11 +743,18 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /* ---------------------------------------------------------------- section */
+    /* ------------------------------------------------------ panel + launcher */
 
-    function ChironSection() {
+    const TABS = [
+      ['credentials', 'Git 凭据', CredentialsPanel],
+      ['media', '媒体库', MediaPanel],
+      ['im', 'IM 机器人', ImPanel],
+    ]
+
+    function ChironPanel({ onClose }) {
       const [status, setStatus] = useState(null)
       const [error, setError] = useState('')
+      const [tab, setTab] = useState('credentials')
       const [busy, setBusy] = useState('')
 
       const reload = useCallback(async () => {
@@ -757,6 +770,14 @@ window.__ModuleLoader__.load({
         reload()
       }, [reload])
 
+      useEffect(() => {
+        const onKey = (event) => {
+          if (event.key === 'Escape') onClose()
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [onClose])
+
       const toggle = async (id, enabled) => {
         setBusy(id)
         setError('')
@@ -770,62 +791,183 @@ window.__ModuleLoader__.load({
       }
 
       const features = status?.features ?? {}
+      const activeTab = features[tab]?.enabled ? tab : TABS.find(([id]) => features[id]?.enabled)?.[0]
+      const Panel = TABS.find(([id]) => id === activeTab)?.[2]
 
       return h(
         'div',
-        { style: css.page },
+        {
+          style: {
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.38)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 2147483000,
+          },
+          onClick: (event) => {
+            if (event.target === event.currentTarget) onClose()
+          },
+        },
         h(
           'div',
-          null,
-          h('h2', { style: { margin: '0 0 6px', fontSize: 16 } }, 'Chiron'),
-          h(
-            'p',
-            { style: css.sub },
-            '三个子功能可独立启停：关掉即释放它的路由、命令与监听，不需要重启 Host。状态保存在 DSH 数据目录，不改 profile 配置。',
-          ),
-          error ? h('p', { style: css.error }, error) : null,
-        ),
-
-        Object.entries(features).map(([id, info]) =>
+          {
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': 'Chiron',
+            style: {
+              width: 'min(920px, 94vw)',
+              maxHeight: '86vh',
+              overflow: 'auto',
+              borderRadius: 14,
+              background: 'var(--dsw-alias-bg-primary, #fff)',
+              color: 'var(--dsw-alias-text-primary, inherit)',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
+              padding: 18,
+            },
+          },
           h(
             'div',
-            { key: id, style: { ...css.card, display: 'flex', alignItems: 'center', gap: 12 } },
-            h(
-              'div',
-              { style: { flex: '1 1 auto' } },
-              h('div', { style: { fontSize: 14, fontWeight: 600 } }, info.label),
+            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
+            h('h2', { style: { margin: 0, fontSize: 17 } }, 'Chiron'),
+            h('span', { style: { ...css.hint, flex: '1 1 auto' } }, '三个子功能可独立启停，关闭会释放其路由、命令与监听'),
+            h('button', { style: css.button, onClick: onClose }, '关闭'),
+          ),
+          error ? h('p', { style: css.error }, error) : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 } },
+            TABS.map(([id, label]) =>
               h(
                 'div',
-                { style: css.hint },
-                `${id} · ${info.mounted ? '已挂载' : '未挂载'}${info.error ? ` · ${info.error}` : ''}`,
+                {
+                  key: id,
+                  style: {
+                    ...css.card,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 12px',
+                    opacity: features[id]?.enabled ? 1 : 0.72,
+                  },
+                },
+                h('span', { style: { fontSize: 13, fontWeight: 600 } }, label),
+                h(Toggle, { enabled: Boolean(features[id]?.enabled), busy: busy === id, onChange: (next) => toggle(id, next) }),
               ),
             ),
-            h(Toggle, { enabled: info.enabled, busy: busy === id, onChange: (next) => toggle(id, next) }),
           ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.1))', marginBottom: 12 } },
+            TABS.map(([id, label]) =>
+              h(
+                'button',
+                {
+                  key: id,
+                  onClick: () => setTab(id),
+                  disabled: !features[id]?.enabled,
+                  style: {
+                    padding: '7px 12px',
+                    fontSize: 13,
+                    border: 'none',
+                    borderBottom: id === activeTab ? '2px solid var(--dsw-alias-accent-fill, #247bbf)' : '2px solid transparent',
+                    background: 'transparent',
+                    color: 'inherit',
+                    cursor: features[id]?.enabled ? 'pointer' : 'not-allowed',
+                    opacity: features[id]?.enabled ? 1 : 0.45,
+                  },
+                },
+                label,
+              ),
+            ),
+          ),
+          Panel ? h(Panel) : h('p', { style: css.hint }, '没有已启用的功能。先打开上面的开关。'),
         ),
-
-        features.credentials?.enabled ? h(CredentialsPanel) : null,
-        features.media?.enabled ? h(MediaPanel) : null,
-        features.im?.enabled ? h(ImPanel) : null,
-
-        h('p', { style: css.hint }, '会话命令：/chiron（功能状态）、/git-cred、/chiron-media、/chiron-im。'),
       )
     }
+
+    function ChironOverlay() {
+      const isOpen = useOpen()
+      if (!isOpen) return null
+      return h(ChironPanel, { onClose: () => setOpen(false) })
+    }
+
+    function ChironLauncher({ wide }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          title: 'Chiron',
+          'aria-label': 'Chiron',
+          onClick: () => setOpen(true),
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: wide ? '6px 10px' : '6px',
+            fontSize: 13,
+            borderRadius: 8,
+            border: '1px solid var(--dsw-alias-border-secondary, rgba(0,0,0,0.12))',
+            background: 'transparent',
+            color: 'inherit',
+            cursor: 'pointer',
+            width: wide ? '100%' : 'auto',
+          },
+        },
+        h(
+          'svg',
+          { width: 16, height: 16, viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+          h('circle', { cx: 12, cy: 12, r: 9, fill: 'none', stroke: 'currentColor', strokeWidth: 2 }),
+          h('path', { d: 'M12 7v10M7 12h10', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' }),
+        ),
+        wide ? h('span', null, 'Chiron') : null,
+      )
+    }
+
+    function ChironSettingsSection() {
+      return h(ChironPanel, { onClose: () => setOpen(false) })
+    }
+
+    /* -------------------------------------------------------------- register */
 
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('settings.section', () =>
-          ctx.slots.register(
-            {
-              name: 'settings.section',
-              id: 'dsh-chiron',
-              order: 60,
-              label: 'Chiron',
-            },
-            ChironSection,
-          ),
-        )
+        const registered = []
+        const failures = []
+
+        const tryRegister = (slot, options, component) => {
+          try {
+            ctx.slots.inject(slot, () => {
+              const dispose = ctx.slots.register({ name: slot, ...options }, component)
+              registered.push(options.id)
+              return dispose
+            })
+          } catch (error) {
+            failures.push(`${slot}: ${error && error.message ? error.message : String(error)}`)
+          }
+        }
+
+        tryRegister('shell.overlay', { id: 'dsh-chiron-panel', order: 900 }, ChironOverlay)
+        tryRegister('sidebar.footer.action', { id: 'dsh-chiron-launcher', order: 40, label: 'Chiron' }, ChironLauncher)
+        tryRegister('settings.section', { id: 'dsh-chiron', order: 60, label: 'Chiron' }, ChironSettingsSection)
+
+        try {
+          void fetch(`${API}/client-hello`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              revision: REVISION,
+              slots: registered,
+              failures,
+              userAgent: typeof navigator === 'undefined' ? '' : navigator.userAgent,
+            }),
+            credentials: 'same-origin',
+          }).catch(() => {})
+        } catch {
+          /* the beacon is diagnostic only */
+        }
       },
     }
   },

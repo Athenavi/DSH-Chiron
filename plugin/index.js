@@ -144,6 +144,26 @@ export function apply(ctx) {
       requestBody: 'buffered',
       fetch: async () => json(status()),
     },
+    {
+      path: `${API_BASE}/client-hello`,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let body
+        try {
+          body = await readBody(request)
+        } catch {
+          body = undefined
+        }
+        await writeJson(path.join(homeDir(), 'client.json'), {
+          at: new Date().toISOString(),
+          revision: String(body?.revision ?? ''),
+          slots: Array.isArray(body?.slots) ? body.slots : [],
+          userAgent: String(body?.userAgent ?? '').slice(0, 200),
+        })
+        return json({ ok: true })
+      },
+    },
   ]
 
   for (const route of controlRoutes) {
@@ -176,12 +196,32 @@ export function apply(ctx) {
     }
     state.ready = true
     reconcile()
-    await writeJson(path.join(homeDir(), 'state.json'), {
-      at: new Date().toISOString(),
-      mounted: [...state.mounted.keys()],
-      errors: state.errors,
-      features: state.settings.features,
-    })
+    const diag = { at: new Date().toISOString(), mounted: [...state.mounted.keys()], errors: state.errors }
+    try {
+      const modules = ctx.get('clientModules')
+      if (modules) {
+        diag.clientPath = modules.clientPath('dsh-chiron') ?? null
+        const graph = modules.graph()
+        const ids = []
+        const collect = (value) => {
+          if (!value || typeof value !== 'object') return
+          if (Array.isArray(value)) {
+            for (const item of value) collect(item)
+            return
+          }
+          if (typeof value.id === 'string' && typeof value.url === 'string') ids.push(value.id)
+          for (const key of Object.keys(value)) collect(value[key])
+        }
+        collect(graph)
+        diag.clientModuleIds = [...new Set(ids)]
+        diag.selfPresent = ids.includes('dsh-chiron')
+      } else {
+        diag.clientModules = 'missing'
+      }
+    } catch (error) {
+      diag.clientGraphError = String(error?.message ?? error)
+    }
+    await writeJson(path.join(homeDir(), 'state.json'), diag)
   })()
 
   ctx.effect(() => () => {
