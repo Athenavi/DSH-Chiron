@@ -370,6 +370,11 @@ check(wrongPass.status === 401, 'wrong passphrase is rejected')
 const restored = await call(RECOVERY_IMPORT, { method: 'POST', body: { code: exported.body.code, passphrase: 'correct horse battery' } })
 check(restored.status === 200 && restored.body.ok === true, 'recovery code restores the master key')
 check(restored.body.rebound === false, 'without an account the restore stays session-only')
+const offlineStatus = (await call(MEDIA_STATUS)).body
+check(offlineStatus.locked === false, 'status stays unlocked after an offline recovery')
+check(offlineStatus.source === 'recovery', 'status reports the recovery source')
+const offlineUpload = await call(UPLOAD, { method: 'POST', body: { name: 'after-recovery.txt', mime: 'text/plain', data: Buffer.from('recovered').toString('base64') } })
+check(offlineUpload.status === 200, 'upload works while unlocked by the recovery code')
 
 // Existing blobs must still decrypt through the recovered key.
 const firstItem = (await call(TREE)).body.items.find((item) => item.name === 'unlock-probe.txt')

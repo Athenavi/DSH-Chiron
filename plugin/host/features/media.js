@@ -589,7 +589,10 @@ async function importRecovery(ctx, body) {
 }
 
 async function mediaStatus(ctx) {
-  if (vault.keys) {
+  // A recovery-code unlock is a deliberate user action: do not re-lock it just
+  // because the account record is absent, or the status endpoint would silently
+  // undo the recovery the operator just performed.
+  if (vault.keys && vault.source !== 'recovery') {
     const material = await accountMaterial(ctx)
     if (material.locked) {
       lock(material.reason)

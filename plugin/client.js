@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '3.1.1'
+    const REVISION = '3.1.2'
 
     /* --------------------------------------------------------------- design */
 
@@ -1404,6 +1404,7 @@ window.__ModuleLoader__.load({
             h('span', { style: s.chip() }, `${tree.usage.items} 项`),
             h('span', { style: s.chip() }, bytesLabel(tree.usage.bytes)),
             h('span', { style: s.chip() }, `${tree.usage.blobs} blob`),
+            vault.source === 'recovery' ? h('span', { style: s.chip('warn') }, '恢复码解锁（仅本次）') : null,
             h('span', { style: s.spacer }),
             h(Button, { onClick: () => fileInput.current && fileInput.current.click() }, '上传文件'),
             h(Button, { onClick: () => folderInput.current && folderInput.current.click() }, '上传文件夹'),
