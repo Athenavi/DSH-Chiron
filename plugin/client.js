@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '3.1.0'
+    const REVISION = '3.1.1'
 
     /* --------------------------------------------------------------- design */
 
@@ -1873,11 +1873,16 @@ window.__ModuleLoader__.load({
             h(
               Button,
               {
-                disabled: busy || passphrase.length < 8,
+                kind: 'primary',
+                disabled: busy,
                 onClick: async () => {
+                  if (passphrase.trim().length < 8) {
+                    toast(`口令至少 8 位（当前 ${passphrase.trim().length} 位）`)
+                    return
+                  }
                   setBusy(true)
                   try {
-                    const result = await api('/media/recovery/export', { passphrase })
+                    const result = await api('/media/recovery/export', { passphrase: passphrase.trim() })
                     setExported(result.code)
                     toast('恢复码已生成，请离线保存')
                   } catch (cause) {
@@ -1900,7 +1905,7 @@ window.__ModuleLoader__.load({
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 } },
             h(
               Field,
-              { label: '口令' },
+              { label: `口令（${passphrase.trim().length}/8）` },
               h('input', {
                 style: { ...s.input, width: 220 },
                 type: 'password',
@@ -1922,11 +1927,22 @@ window.__ModuleLoader__.load({
               Button,
               {
                 style: { marginTop: 18 },
-                disabled: busy || !importCode.trim() || passphrase.length < 8,
+                disabled: busy,
                 onClick: async () => {
+                  if (!importCode.trim()) {
+                    toast('请粘贴恢复码')
+                    return
+                  }
+                  if (passphrase.trim().length < 8) {
+                    toast(`口令至少 8 位（当前 ${passphrase.trim().length} 位）`)
+                    return
+                  }
                   setBusy(true)
                   try {
-                    const result = await api('/media/recovery/import', { code: importCode, passphrase })
+                    const result = await api('/media/recovery/import', {
+                      code: importCode,
+                      passphrase: passphrase.trim(),
+                    })
                     await reload()
                     toast(result.rebound ? '已导入并重新绑定到当前账号' : '已导入（当前未登录，仅本次可用）')
                   } catch (cause) {
