@@ -19,8 +19,10 @@ import path from 'node:path'
 
 import { homeDir, readJson, writeJson, ids } from '../store.js'
 import { API_BASE, readJson as readBody, fail, json, safeSegment, clampInt } from '../http.js'
+import { createQqClient } from '../im/qq.js'
 
-const PLATFORMS = new Set(['dingtalk', 'feishu', 'generic'])
+const PLATFORMS = new Set(['dingtalk', 'feishu', 'generic', 'qq'])
+const QQ_SECRET_OWNER = 'dsh-chiron-im'
 const INBOX_LIMIT = 200
 const INBOUND_PATH = '/chiron-im/inbound'
 
@@ -51,7 +53,9 @@ function publicView(connection) {
     platform: connection.platform,
     label: connection.label,
     url: connection.url,
-    hasSecret: Boolean(connection.secret),
+    hasSecret: Boolean(connection.secret) || connection.platform === 'qq',
+    appId: connection.appId ?? null,
+    sandbox: Boolean(connection.sandbox),
     inboundToken: connection.inboundToken,
     autoReply: Boolean(connection.autoReply),
     createdAt: connection.createdAt,
@@ -104,6 +108,12 @@ async function send(body) {
   const connections = await readConnections()
   const connection = connections.find((entry) => entry.id === id)
   if (!connection) return fail('unknown connection', 404)
+  if (connection.platform === 'qq') {
+    const entry = qqRuntime.get(connection.id)
+    if (!entry?.lastInbound) return fail('qq 需要先收到一条消息：被动回复必须带 msg_id', 409)
+    const result = await entry.client.reply(entry.lastInbound, text)
+    return json(result, result.delivered > 0 ? 200 : 502)
+  }
   try {
     const result = await deliver(connection, text)
     return json(result, result.ok ? 200 : 502)
@@ -112,23 +122,41 @@ async function send(body) {
   }
 }
 
-async function createConnection(body) {
+async function createConnection(ctx, body) {
   const platform = String(body?.platform ?? 'generic')
   if (!PLATFORMS.has(platform)) return fail(`platform must be one of ${[...PLATFORMS].join(', ')}`)
   const url = String(body?.url ?? '').trim()
-  if (!/^https?:\/\//i.test(url)) return fail('url must start with http:// or https://')
+  // QQ is gateway-driven: it has no webhook URL, so the URL rule applies only to
+  // the webhook platforms (dingtalk/feishu/generic).
+  if (platform !== 'qq' && !/^https?:\/\//i.test(url)) {
+    return fail('url must start with http:// or https://')
+  }
   const label = safeSegment(body?.label || platform, 'label')
   if (label.error) return fail(label.error)
   const secret = String(body?.secret ?? '')
+  if (platform === 'qq') {
+    if (!String(body?.appId ?? '').trim()) return fail('qq requires appId')
+    if (!secret) return fail('qq requires appSecret')
+  }
   const connection = {
     id: ids.next('im-'),
     platform,
     label: label.value,
     url,
     secret: secret || null,
+    appId: platform === 'qq' ? String(body?.appId ?? '').trim() : null,
+    sandbox: platform === 'qq' ? Boolean(body?.sandbox) : false,
     inboundToken: crypto.randomBytes(16).toString('hex'),
     autoReply: Boolean(body?.autoReply),
     createdAt: new Date().toISOString(),
+  }
+  if (platform === 'qq') {
+    await ctx.credentials.modifyRecord(`${QQ_SECRET_OWNER}/${connection.id}`, async () => ({
+      kind: 'api-key',
+      payload: { appSecret: secret },
+    }))
+    // The AppSecret lives in the credential store, never in connections.json.
+    connection.secret = null
   }
   const connections = await readConnections()
   connections.push(connection)
@@ -136,13 +164,90 @@ async function createConnection(body) {
   return json({ connection: publicView(connection) })
 }
 
-async function deleteConnection(body) {
+async function deleteConnection(ctx, body) {
   const id = String(body?.id ?? '')
   const connections = await readConnections()
   const next = connections.filter((entry) => entry.id !== id)
   if (next.length === connections.length) return fail('unknown connection', 404)
   await writeConnections(next)
+  try {
+    await ctx.credentials.deleteRecord(`${QQ_SECRET_OWNER}/${id}`)
+  } catch {
+    /* a missing record is a valid outcome */
+  }
   return json({ ok: true })
+}
+
+/* ---------------------------------------------------------------- qq runtime */
+
+/** connectionId → { client, lastInbound } */
+const qqRuntime = new Map()
+
+async function qqSecret(ctx, id) {
+  try {
+    const record = await ctx.credentials.readRecord(`${QQ_SECRET_OWNER}/${id}`)
+    return record?.payload?.appSecret ?? null
+  } catch {
+    return null
+  }
+}
+
+async function handleQqInbound(ctx, connection, inbound) {
+  const entry = qqRuntime.get(connection.id)
+  if (entry) entry.lastInbound = inbound
+  const messages = await readInbox()
+  messages.push({
+    id: ids.next('msg-'),
+    connectionId: connection.id,
+    platform: 'qq',
+    direction: 'in',
+    text: String(inbound.text ?? '').slice(0, 4000),
+    chatId: inbound.chatId,
+    senderId: inbound.senderId,
+    at: new Date().toISOString(),
+  })
+  await writeInbox(messages)
+  if (connection.autoReply && entry) {
+    try {
+      await entry.client.reply(inbound, `已收到：${String(inbound.text ?? '').slice(0, 80)}`)
+    } catch {
+      /* auto-reply failures must not fail the inbound path */
+    }
+  }
+}
+
+async function startQqConnections(ctx) {
+  const connections = await readConnections()
+  for (const connection of connections) {
+    if (connection.platform !== 'qq') continue
+    if (qqRuntime.has(connection.id)) continue
+    const appSecret = await qqSecret(ctx, connection.id)
+    if (!appSecret) continue
+    const client = createQqClient({
+      appId: connection.appId,
+      appSecret,
+      sandbox: connection.sandbox,
+      onEvent: (inbound) => void handleQqInbound(ctx, connection, inbound),
+      logger: (...args) => console.warn('[dsh-chiron][im]', ...args),
+    })
+    qqRuntime.set(connection.id, { client, lastInbound: null })
+    try {
+      await client.start()
+    } catch (error) {
+      console.warn('[dsh-chiron][im] qq start failed', error?.message ?? error)
+    }
+  }
+}
+
+async function stopQqConnections() {
+  for (const [id, entry] of qqRuntime) {
+    try {
+      await entry.client.stop()
+    } catch {
+      /* ignore */
+    }
+    qqRuntime.delete(id)
+  }
 }
 
 function tokenMatches(expected, given) {
@@ -219,10 +324,16 @@ function sendNodeJson(res, body, status = 200) {
   res.end(text)
 }
 
-export function createImFeature() {
+export function createImFeature(ctx) {
   return {
     id: 'im',
     label: 'IM 机器人',
+    setup() {
+      void startQqConnections(ctx)
+      return () => {
+        void stopQqConnections()
+      }
+    },
     routes: [
       {
         path: `${API_BASE}/im/connections`,
@@ -235,8 +346,8 @@ export function createImFeature() {
           }
           const body = await readBody(request)
           const action = String(body?.action ?? 'create')
-          if (action === 'create') return createConnection(body)
-          if (action === 'delete') return deleteConnection(body)
+          if (action === 'create') return createConnection(ctx, body)
+          if (action === 'delete') return deleteConnection(ctx, body)
           if (action === 'send') return send(body)
           return fail(`unknown action: ${action}`)
         },

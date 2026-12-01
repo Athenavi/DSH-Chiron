@@ -91,7 +91,19 @@
 
 **移植要点**：QQ 是"网关推送"，微信是"长轮询拉取"。前者需要 WebSocket + 心跳 + Resume（Node 24 已有全局 `WebSocket`），后者只需要定时 `fetch` + 游标；两者都不需要引入第三方 SDK。
 
-## 6. 需要拍板
+## 6. 当前实现状态（2026-12）
+
+| 项 | 状态 |
+|---|---|
+| QQ 协议适配器 plugin/host/im/qq.js | ✅ token 缓存 / 私域→公域 intents 回退 / 心跳 / Resume / op9 处理 |
+| 事件映射 | ✅ C2C_MESSAGE_CREATE、GROUP_AT_MESSAGE_CREATE、AT_MESSAGE_CREATE、MESSAGE_CREATE |
+| 被动回复 | ✅ 1500 字节切块、最多 5 条、超限标记、剥 markdown 围栏 |
+| 连接管理 | ✅ 平台 qq（appId + appSecret + sandbox）；AppSecret 存凭据库，connections.json 不含密钥 |
+| 入站落库 | ✅ 进收件箱（含 chatId / senderId），可选自动回执 |
+| 回环测试 | ✅ scripts/qq-selftest.mjs（22 项，无网络无凭据） |
+| 待做 | ⏳ 真机联调（需 AppID/AppSecret）；⏳ 入站驱动 Agent 的 /bind 门控与限流；⏳ inline keyboard 审批 |
+
+## 7. 需要拍板
 
 - QQ 机器人是否有开发者资质/沙箱账号？
 - 微信是走**企业微信机器人（仅通知）**、**企业微信应用（双向）**，还是**第三方个人号网关**？

@@ -330,6 +330,28 @@ check(inbox.messages.length === 1 && inbox.messages[0].text === 'hello from im',
 check((await call(INBOX, { method: 'POST', body: { action: 'clear' } })).status === 200, 'inbox can be cleared')
 check((await call(INBOX)).body.messages.length === 0, 'inbox is empty after clearing')
 
+/* ------------------------------------------------------------- 5b. qq bot */
+
+check(
+  (await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'create', platform: 'qq', label: 'q', url: 'https://x' } })).status === 400,
+  'qq connection requires appId',
+)
+let qqResult = await call(IM_CONNECTIONS, {
+  method: 'POST',
+  body: { action: 'create', platform: 'qq', label: 'qq-bot', appId: '102000000', secret: 'qq-secret', sandbox: true },
+})
+check(qqResult.status === 200 && qqResult.body.connection.appId === '102000000', 'qq connection created with appId')
+check(qqResult.body.connection.sandbox === true, 'qq sandbox flag stored')
+check(qqResult.body.connection.hasSecret === true, 'qq connection reports a stored secret')
+check(!JSON.stringify(qqResult.body).includes('qq-secret'), 'qq connection view never returns the secret')
+const qqConnections = await fs.readFile(path.join(home, 'dsh-chiron', 'im', 'connections.json'), 'utf8')
+check(!qqConnections.includes('qq-secret'), 'connections.json holds no qq appSecret')
+check([...records.keys()].some((key) => key.startsWith('dsh-chiron-im/')), 'qq appSecret stored as a credential record')
+
+const qqId = qqResult.body.connection.id
+check((await call(IM_CONNECTIONS, { method: 'POST', body: { action: 'delete', id: qqId } })).status === 200, 'qq connection deleted')
+check(![...records.keys()].some((key) => key.endsWith(qqId)), 'deleting a qq connection removes its credential record')
+
 /* --------------------------------------------------------------- 6. cleanup */
 
 check((await call(FEATURES, { method: 'POST', body: { id: 'credentials', enabled: false } })).body.features.credentials.mounted === false, 'credentials can be turned off')

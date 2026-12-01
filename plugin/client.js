@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.5.0'
+    const REVISION = '2.6.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -1812,6 +1812,7 @@ window.__ModuleLoader__.load({
       ['dingtalk', '钉钉'],
       ['feishu', '飞书'],
       ['generic', '通用'],
+      ['qq', 'QQ 机器人'],
     ]
 
     function ImView({ toast }) {
@@ -1944,7 +1945,17 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setDraft({ ...draft, label: event.target.value }),
               }),
             ),
-            h(
+            draft.platform === 'qq'
+              ? h(
+                  Field,
+                  { label: 'AppID', hint: 'QQ 开发者平台的机器人 AppID' },
+                  h('input', {
+                    style: { ...s.input, width: '100%' },
+                    value: draft.appId ?? '',
+                    onChange: (event) => setDraft({ ...draft, appId: event.target.value }),
+                  }),
+                )
+              : h(
               Field,
               { label: 'Webhook URL', hint: '钉钉/飞书机器人地址；通用 webhook 填任意 HTTP 端点' },
               h('input', {
@@ -1954,9 +1965,21 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setDraft({ ...draft, url: event.target.value }),
               }),
             ),
+            draft.platform === 'qq'
+              ? h(
+                  'label',
+                  { style: { ...s.meta, display: 'flex', alignItems: 'center', gap: 4, marginTop: 18 } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(draft.sandbox),
+                    onChange: (event) => setDraft({ ...draft, sandbox: event.target.checked }),
+                  }),
+                  '使用 sandbox.api.sgroup.qq.com',
+                )
+              : null,
             h(
               Field,
-              { label: '加签 secret（可空）' },
+              { label: draft.platform === 'qq' ? 'AppSecret' : '加签 secret（可空）' },
               h('input', {
                 style: { ...s.input, width: '100%' },
                 type: 'password',
