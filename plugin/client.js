@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.3.0'
+    const REVISION = '2.4.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -642,6 +642,203 @@ window.__ModuleLoader__.load({
             boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
           },
         }),
+      )
+    }
+
+    /* --------------------------------------------------------------- personas */
+
+    function PersonasView({ toast }) {
+      const [data, setData] = useState({ activeId: null, activeName: null, personas: [] })
+      const [loading, setLoading] = useState(true)
+      const [editing, setEditing] = useState(null)
+      const [busy, setBusy] = useState(false)
+
+      const reload = useCallback(async () => {
+        try {
+          setData(await api('/personas'))
+        } catch (cause) {
+          toast(cause.message)
+        } finally {
+          setLoading(false)
+        }
+      }, [toast])
+
+      useEffect(() => {
+        reload()
+      }, [reload])
+
+      const act = async (payload, done) => {
+        setBusy(true)
+        try {
+          await api('/personas', payload)
+          await reload()
+          if (done) toast(done)
+        } catch (cause) {
+          toast(cause.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const startEdit = async (id) => {
+        if (!id) {
+          setEditing({ id: null, name: '', description: '', prompt: '' })
+          return
+        }
+        try {
+          const body = await api('/personas', { action: 'read', id })
+          setEditing({ ...body.persona })
+        } catch (cause) {
+          toast(cause.message)
+        }
+      }
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        h(
+          'div',
+          { style: s.card },
+          h(
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '人格'),
+            data.activeName ? h('span', { style: s.chip('ok') }, `当前：${data.activeName}`) : h('span', { style: s.chip() }, '未启用'),
+            h('span', { style: s.spacer }),
+            h(Button, { onClick: () => startEdit(null) }, '新建'),
+            data.activeId ? h(Button, { onClick: () => act({ action: 'activate', id: null }, '已清除当前人格') }, '清除当前') : null,
+          ),
+          h(
+            'p',
+            { style: s.meta },
+            '人格是一段系统提示片段。启用后，它会在下一次组装提示词时生效（不需要重启）。',
+          ),
+          loading
+            ? h('p', { style: { ...s.meta, marginTop: 8 } }, '读取中…')
+            : data.personas.length === 0
+              ? h(Empty, { text: '还没有人格', hint: '新建一个，写入角色、语气、输出约定' })
+              : h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } },
+                  data.personas.map((persona) =>
+                    h(
+                      'div',
+                      {
+                        key: persona.id,
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: 10,
+                          borderRadius: 10,
+                          background: t.inset,
+                          border: `1px solid ${persona.id === data.activeId ? t.brand : 'transparent'}`,
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { flex: '1 1 auto', minWidth: 0 } },
+                        h('div', { style: { fontSize: 13, fontWeight: 600 } }, persona.name),
+                        h(
+                          'div',
+                          { style: { ...s.meta, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                          persona.description || '—',
+                          ` · ${persona.promptChars} 字`,
+                        ),
+                      ),
+                      persona.id === data.activeId
+                        ? h('span', { style: s.chip('ok') }, '启用中')
+                        : h(
+                            Button,
+                            { style: { height: 26, padding: '0 10px', fontSize: 12 }, onClick: () => act({ action: 'activate', id: persona.id }, `已启用 ${persona.name}`) },
+                            '启用',
+                          ),
+                      h(Button, { style: { height: 26, padding: '0 10px', fontSize: 12 }, onClick: () => startEdit(persona.id) }, '编辑'),
+                      h(
+                        Button,
+                        {
+                          kind: 'danger',
+                          onClick: () => {
+                            if (!window.confirm(`删除人格「${persona.name}」？`)) return
+                            act({ action: 'delete', id: persona.id }, '已删除')
+                          },
+                        },
+                        '删除',
+                      ),
+                    ),
+                  ),
+                ),
+        ),
+        editing
+          ? h(
+              'div',
+              { style: s.card },
+              h('div', { style: s.cardHead }, h('h3', { style: s.h3 }, editing.id ? '编辑人格' : '新建人格')),
+              h(
+                'div',
+                { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
+                h(
+                  Field,
+                  { label: '名称' },
+                  h('input', {
+                    style: { ...s.input, width: '100%' },
+                    value: editing.name,
+                    onChange: (event) => setEditing({ ...editing, name: event.target.value }),
+                  }),
+                ),
+                h(
+                  Field,
+                  { label: '一句话描述' },
+                  h('input', {
+                    style: { ...s.input, width: '100%' },
+                    value: editing.description,
+                    onChange: (event) => setEditing({ ...editing, description: event.target.value }),
+                  }),
+                ),
+              ),
+              h(
+                'label',
+                { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('span', { style: { fontSize: 11, color: t.muted } }, '系统提示片段'),
+                h('textarea', {
+                  style: {
+                    ...s.input,
+                    height: 180,
+                    padding: 10,
+                    lineHeight: 1.5,
+                    resize: 'vertical',
+                    fontFamily: t.mono,
+                    fontSize: 12,
+                  },
+                  value: editing.prompt,
+                  placeholder: '例如：你是一位严谨的代码审查员，先给结论再给依据，不接受未经证实的断言。',
+                  onChange: (event) => setEditing({ ...editing, prompt: event.target.value }),
+                }),
+              ),
+              h(
+                'div',
+                { style: { ...s.row, marginTop: 10 } },
+                h(
+                  Button,
+                  {
+                    kind: 'primary',
+                    disabled: busy || !editing.name.trim() || !editing.prompt.trim(),
+                    onClick: () =>
+                      act(
+                        editing.id
+                          ? { action: 'update', id: editing.id, name: editing.name, description: editing.description, prompt: editing.prompt }
+                          : { action: 'create', name: editing.name, description: editing.description, prompt: editing.prompt },
+                        editing.id ? '已保存' : '已创建',
+                      ).then(() => setEditing(null)),
+                  },
+                  editing.id ? '保存' : '创建',
+                ),
+                h(Button, { onClick: () => setEditing(null) }, '取消'),
+                h('span', { style: s.spacer }),
+                h('span', { style: s.meta }, `${editing.prompt.length} 字 / 8000`),
+              ),
+            )
+          : null,
       )
     }
 
@@ -1845,6 +2042,7 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------------ panel */
 
     const SECTIONS = [
+      { id: 'personas', label: '人格', hint: '系统提示片段', view: PersonasView },
       { id: 'credentials', label: 'Git 凭据', hint: '按主机保管 push 凭据', view: CredentialsView },
       { id: 'media', label: '媒体库', hint: '加密存储与预览', view: MediaView },
       { id: 'im', label: 'IM 机器人', hint: 'webhook 进出站', view: ImView },

@@ -33,6 +33,7 @@ const commands = new Map()
 const listeners = new Map()
 const records = new Map()
 const tools = new Map()
+const prompts = { variables: new Map(), sections: [] }
 
 const ctx = {
   connection: {
@@ -58,6 +59,19 @@ const ctx = {
     },
     schemas() {
       return [...tools.keys()].map((name) => ({ name }))
+    },
+  },
+  systemPrompt: {
+    variable(name, provider) {
+      prompts.variables.set(name, provider)
+      return () => prompts.variables.delete(name)
+    },
+    section(section) {
+      prompts.sections.push(section)
+      return () => {
+        const index = prompts.sections.indexOf(section)
+        if (index >= 0) prompts.sections.splice(index, 1)
+      }
     },
   },
   webServer: {
@@ -152,7 +166,42 @@ check(persisted.features.im === true && persisted.features.media === true, 'togg
 check((await call(FEATURES, { method: 'POST', body: { id: 'nope', enabled: true } })).status === 400, 'unknown feature rejected')
 check((await call(FEATURES, { method: 'POST', body: { id: 'im', enabled: 'yes' } })).status === 400, 'non-boolean toggle rejected')
 
-/* --------------------------------------------------------- 3. credentials */
+/* --------------------------------------------------------- 3. personas */
+
+const PERSONAS = '/api/chiron/personas'
+status = (await call(FEATURES)).body
+check(status.features.personas.enabled === true && status.features.personas.mounted === true, 'personas on by default')
+check(routes.has(PERSONAS), 'personas route mounted')
+check(prompts.variables.has('chiron_persona'), 'persona prompt variable registered')
+check(prompts.sections.some((section) => section.name === 'chiron:persona'), 'persona prompt section registered')
+
+let personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'create', name: '审查员', description: '严格', prompt: '你是严格的代码审查员。' } })
+check(personaResult.status === 200, 'persona created')
+const personaId = personaResult.body.persona.id
+let personas = (await call(PERSONAS)).body
+check(personas.personas.length === 1 && personas.personas[0].promptChars > 0, 'persona listed with prompt size')
+check(!('prompt' in personas.personas[0]), 'list never returns the prompt body')
+
+personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'read', id: personaId } })
+check(personaResult.body.persona.prompt === '你是严格的代码审查员。', 'read returns the prompt body')
+
+check(prompts.variables.get('chiron_persona')() === '', 'inactive persona contributes no text')
+personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'activate', id: personaId } })
+check(personaResult.body.view.activeId === personaId, 'persona activated')
+check(prompts.variables.get('chiron_persona')() === '你是严格的代码审查员。', 'active persona feeds the prompt variable')
+
+personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'update', id: personaId, prompt: '你是温柔的审查员。' } })
+check(personaResult.status === 200, 'persona updated')
+check(prompts.variables.get('chiron_persona')() === '你是温柔的审查员。', 'update reaches the next assembly')
+
+personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'activate', id: null } })
+check(personaResult.body.view.activeId === null && prompts.variables.get('chiron_persona')() === '', 'clearing the active persona empties the variable')
+
+personaResult = await call(PERSONAS, { method: 'POST', body: { action: 'delete', id: personaId } })
+check(personaResult.status === 200 && personaResult.body.view.personas.length === 0, 'persona deleted')
+check(commands.has('persona'), 'command /persona registered')
+
+/* --------------------------------------------------------- 4. credentials */
 
 let result = await call(CREDS)
 check(result.body.entries.length === 0, 'credentials list starts empty')

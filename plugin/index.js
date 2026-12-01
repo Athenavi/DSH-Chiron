@@ -21,17 +21,19 @@ import { API_BASE, json, readJson as readBody, fail } from './host/http.js'
 import { createCredentialsFeature } from './host/features/credentials.js'
 import { createMediaFeature } from './host/features/media.js'
 import { createImFeature } from './host/features/im.js'
+import { createPersonasFeature, primePersonas } from './host/features/personas.js'
 
 export const name = 'chiron'
 export const inject = ['connection', 'commands', 'credentials', 'webServer', 'tools']
 
 const FEATURES = {
+  personas: { label: '人格', create: createPersonasFeature },
   credentials: { label: 'Git 凭据', create: createCredentialsFeature },
   media: { label: '媒体库', create: createMediaFeature },
   im: { label: 'IM 机器人', create: createImFeature },
 }
 
-const DEFAULTS = { version: 1, features: { credentials: true, media: true, im: false } }
+const DEFAULTS = { version: 1, features: { personas: true, credentials: true, media: true, im: false } }
 
 const settingsFile = () => path.join(homeDir(), 'settings.json')
 
@@ -70,6 +72,10 @@ export function apply(ctx) {
     try {
       for (const route of feature.routes ?? []) {
         disposers.push(ctx.connection.fetch.register(route))
+      }
+      if (typeof feature.setup === 'function') {
+        const dispose = feature.setup()
+        if (typeof dispose === 'function') disposers.push(dispose)
       }
       for (const command of feature.commands ?? []) {
         disposers.push(ctx.commands.register(command))
@@ -216,6 +222,11 @@ export function apply(ctx) {
   })
 
   void (async () => {
+    try {
+      await primePersonas()
+    } catch {
+      /* a broken persona file must not stop the other features */
+    }
     try {
       state.settings = normalizeSettings(await readJson(settingsFile(), undefined))
     } catch {
