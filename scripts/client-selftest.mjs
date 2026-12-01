@@ -60,12 +60,14 @@ globalThis.location = { origin: 'http://localhost' }
 globalThis.document = { createElement: () => ({ click() {} }) }
 globalThis.URL.createObjectURL = () => 'blob:stub'
 globalThis.URL.revokeObjectURL = () => {}
+const calls = []
 globalThis.fetch = async (url, init) => {
+  calls.push({ url: String(url), body: init?.body })
   if (String(url).endsWith('/client-hello')) {
     beacons.push({ url, body: JSON.parse(init.body) })
     return { ok: true, status: 200, text: async () => '{"ok":true}' }
   }
-  return { ok: true, status: 200, text: async () => '{}' }
+  return { ok: true, status: 200, text: async () => '{"ok":true}' }
 }
 
 const requireStub = (id) => {
@@ -149,6 +151,42 @@ check(!overlayTree?.props?.children?.some?.((child) => child && child.props?.rol
 
 const launcherTree = launcher.component({ wide: true })
 check(Boolean(launcherTree) && launcherTree.props?.title === 'Chiron', 'launcher renders a labelled button')
+
+/* ------------------------------------------------------------------ answer save */
+
+const saveAction = registered.find((entry) => entry.id === 'chiron-save-answer')
+check(Boolean(saveAction), 'answer-save action registered')
+
+// A snapshot shaped like the real one: nodes store → { data: { finalNode, blocks } }
+const snapshot = {
+  nodes: {
+    values: () => [
+      { data: { status: 'settled', finalNode: { messageId: 'msg-1' }, blocks: [{ kind: 'text', text: '答案是 42。' }] } },
+      { data: { status: 'settled', finalNode: { messageId: 'msg-2' }, blocks: [{ kind: 'text', text: 'other' }] } },
+    ],
+  },
+}
+const useChat = (selector) => selector(snapshot)
+
+const before = calls.length
+const tree = saveAction.component({ messageId: 'msg-1', useChat })
+check(typeof tree?.props?.onClick === 'function', 'action renders a clickable control')
+await tree.props.onClick({ stopPropagation() {}, preventDefault() {} })
+await new Promise((resolve) => setTimeout(resolve, 30))
+const uploaded = calls.slice(before).find((call) => call.url.includes('/media/upload'))
+check(Boolean(uploaded), 'clicking the action uploads the answer text')
+const decoded = uploaded ? Buffer.from(JSON.parse(uploaded.body).data, 'base64').toString('utf8') : ''
+check(decoded.includes('答案是 42'), 'uploaded payload carries the selected answer text')
+
+const beforeEmpty = calls.length
+const emptyTree = saveAction.component({ messageId: 'msg-missing', useChat })
+await emptyTree.props.onClick({ stopPropagation() {}, preventDefault() {} })
+await new Promise((resolve) => setTimeout(resolve, 30))
+check(!calls.slice(beforeEmpty).some((call) => call.url.includes('/media/upload')), 'unknown message id uploads nothing')
+check(
+  calls.slice(beforeEmpty).some((call) => call.url.includes('/client-note')),
+  'unknown message id records a shape note',
+)
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 if (failures > 0) process.exitCode = 1

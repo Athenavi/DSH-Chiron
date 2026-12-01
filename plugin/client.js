@@ -346,24 +346,71 @@ window.__ModuleLoader__.load({
     }
 
     /** Reads one assistant answer's text out of the chat snapshot by durable message id. */
-    function answerTextFor(useChat, messageId) {
+    function deepFindAnswer(snapshot, messageId) {
+      if (!snapshot || !messageId) return ''
+      const seen = new Set()
+      const queue = [snapshot]
+      let steps = 0
+      while (queue.length > 0 && steps < 20000) {
+        steps += 1
+        const value = queue.shift()
+        if (!value || typeof value !== 'object' || seen.has(value)) continue
+        seen.add(value)
+        if (Array.isArray(value)) {
+          for (const entry of value) queue.push(entry)
+          continue
+        }
+        const matched = value.finalNode?.messageId === messageId || value.messageId === messageId
+        if (matched) {
+          const blocks = value.blocks ?? value.content?.blocks ?? []
+          if (Array.isArray(blocks)) {
+            const text = blocks
+              .filter((block) => block && block.kind === 'text')
+              .map((block) => block.text)
+              .join('')
+            if (text.trim()) return text
+          }
+        }
+        try {
+          if (value.nodes && typeof value.nodes.values === 'function') queue.push(...value.nodes.values())
+        } catch {
+          /* some stores expose values() only in certain phases */
+        }
+        for (const key of Object.keys(value)) {
+          if (key === 'nodes') continue
+          const next = value[key]
+          if (next && typeof next === 'object') queue.push(next)
+        }
+      }
+      return ''
+    }
+
+    function snapshotShape(snapshot) {
+      const shape = { top: [], nodeKeys: [], dataKeys: [] }
+      try {
+        shape.top = Object.keys(snapshot ?? {}).slice(0, 30)
+        const nodes = snapshot?.nodes
+        const list = typeof nodes?.values === 'function' ? nodes.values() : []
+        shape.nodesCount = Array.isArray(list) ? list.length : -1
+        const first = Array.isArray(list) ? list[0] : undefined
+        if (first) {
+          shape.nodeKeys = Object.keys(first).slice(0, 20)
+          shape.dataKeys = Object.keys(first.data ?? {}).slice(0, 20)
+        }
+      } catch (error) {
+        shape.error = String(error?.message ?? error)
+      }
+      return shape
+    }
+
+    /** Legacy shape kept for the first implementation; now a thin wrapper. */
+    function answerTextFor(useChat, messageId, onSnapshot) {
       if (typeof useChat !== 'function' || !messageId) return ''
       try {
         return (
           useChat((snapshot) => {
-            const nodes = snapshot?.nodes
-            if (!nodes) return ''
-            const list = typeof nodes.values === 'function' ? nodes.values() : []
-            for (const node of list) {
-              const data = node?.data
-              if (!data || data.finalNode?.messageId !== messageId) continue
-              const blocks = Array.isArray(data.blocks) ? data.blocks : []
-              return blocks
-                .filter((block) => block && block.kind === 'text')
-                .map((block) => block.text)
-                .join('')
-            }
-            return ''
+            if (typeof onSnapshot === 'function' && snapshot) onSnapshot(snapshot)
+            return deepFindAnswer(snapshot, messageId)
           }) ?? ''
         )
       } catch {
@@ -723,6 +770,7 @@ window.__ModuleLoader__.load({
       const [folderId, setFolderId] = useState('root')
       const [selection, setSelection] = useState([])
       const [preview, setPreview] = useState(null)
+      const [thumbs, setThumbs] = useState({})
       const [newFolder, setNewFolder] = useState('')
       const [busy, setBusy] = useState(false)
       const [progress, setProgress] = useState('')
@@ -742,6 +790,35 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         reload()
       }, [reload])
+
+      // Thumbnails for the current folder: decrypt once per view, keep in memory.
+      useEffect(() => {
+        let cancelled = false
+        const targets = tree.items
+          .filter((item) => item.folderId === folderId && (item.mime || '').startsWith('image/'))
+          .filter((item) => (item.size ?? 0) <= 4 * 1024 * 1024)
+          .slice(0, 60)
+        if (targets.length === 0) {
+          setThumbs({})
+          return undefined
+        }
+        Promise.all(
+          targets.map(async (item) => {
+            try {
+              const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+              return [item.id, `data:${item.mime};base64,${body.data}`]
+            } catch {
+              return [item.id, '']
+            }
+          }),
+        ).then((pairs) => {
+          if (cancelled) return
+          setThumbs(Object.fromEntries(pairs.filter(([, value]) => value)))
+        })
+        return () => {
+          cancelled = true
+        }
+      }, [tree, folderId])
 
       const foldersById = useMemo(() => {
         const map = new Map([['root', { id: 'root', name: '/', parentId: null }]])
@@ -1010,11 +1087,39 @@ window.__ModuleLoader__.load({
                           gap: 6,
                         },
                       },
-                      h(
-                        'div',
-                        { style: { fontSize: 20, opacity: 0.7 } },
-                        item.mime && item.mime.startsWith('image/') ? '🖼' : item.mime === 'text/markdown' ? '📝' : '📄',
-                      ),
+                      thumbs[item.id]
+                        ? h('img', {
+                            src: thumbs[item.id],
+                            alt: item.name,
+                            style: {
+                              width: '100%',
+                              height: 84,
+                              objectFit: 'cover',
+                              borderRadius: 6,
+                              display: 'block',
+                              background: t.inset,
+                            },
+                          })
+                        : h(
+                            'div',
+                            {
+                              style: {
+                                height: 84,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                fontSize: 22,
+                                opacity: 0.55,
+                                borderRadius: 6,
+                                background: t.inset,
+                              },
+                            },
+                            (item.mime || '').startsWith('image/')
+                              ? '🖼'
+                              : item.mime === 'text/markdown'
+                                ? '📝'
+                                : '📄',
+                          ),
                       h(
                         'div',
                         {
@@ -1702,6 +1807,7 @@ window.__ModuleLoader__.load({
       const messageId = props?.messageId
       const useChat = props?.useChat
       const [failReason, setFailReason] = useState('')
+      const snapshotRef = useRef(null)
 
       useEffect(() => {
         try {
@@ -1736,10 +1842,13 @@ window.__ModuleLoader__.load({
                 setFailReason('该插槽未提供 useChat，无法读取正文')
                 toastBus.push('无法读取回答正文：插槽未提供 useChat')
               } else {
-                text = answerTextFor(useChat, messageId)
+                text = answerTextFor(useChat, messageId, (snapshot) => {
+                  snapshotRef.current = snapshot
+                })
                 if (!text || !text.trim()) {
                   setFailReason('没有读到这段回答的正文')
-                  toastBus.push('没有读到这段回答的正文（messageId 可能尚未落定）')
+                  note('assistant-action-shape', snapshotShape(snapshotRef.current))
+                  toastBus.push('没有读到这段回答的正文（已记录节点结构，供定位）')
                 } else {
                   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
                   await saveTextToLibrary(text, `answer-${stamp}.md`)
