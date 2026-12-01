@@ -1402,7 +1402,6 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = useState(null)
       const [active, setActive] = useState('credentials')
       const [busy, setBusy] = useState('')
-      const toastMessage = useToast()
 
       const reload = useCallback(async () => {
         try {
@@ -1500,7 +1499,6 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: s.content }, View ? h(View, { toast: (message) => toastBus.push(message) }) : h(Empty, { text: '没有启用的功能' })),
         ),
-        toastMessage ? h('div', { style: s.toast }, toastMessage) : null,
       )
     }
 
@@ -1574,9 +1572,17 @@ window.__ModuleLoader__.load({
     }
 
     function ChironOverlay() {
+      // Hooks must run unconditionally: the toast host is mounted for the whole
+      // session, so actions rendered in other slots can report their outcome even
+      // while the panel is closed.
+      const message = useToast()
       const isOpen = useOpen()
-      if (!isOpen) return null
-      return h(ChironPanel, { onClose: () => setOpen(false) })
+      return h(
+        React.Fragment,
+        null,
+        isOpen ? h(ChironPanel, { onClose: () => setOpen(false) }) : null,
+        message ? h('div', { style: s.toast }, message) : null,
+      )
     }
 
     function ChironLauncher({ wide }) {
@@ -1677,28 +1683,75 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ChironSaveAnswer({ messageId, useChat }) {
+    /** Fire-and-forget diagnostic note; the Host appends it to client-notes.json. */
+    function note(kind, data) {
+      try {
+        void fetch(`${API}/client-note`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind, ...data }),
+          credentials: 'same-origin',
+        }).catch(() => {})
+      } catch {
+        /* diagnostics only */
+      }
+    }
+
+    function ChironSaveAnswer(props) {
       const [busy, setBusy] = useState(false)
+      const messageId = props?.messageId
+      const useChat = props?.useChat
+      const [failReason, setFailReason] = useState('')
+
+      useEffect(() => {
+        try {
+          console.debug('[dsh-chiron] assistant action props:', Object.keys(props ?? {}))
+        } catch {
+          /* ignore */
+        }
+        note('assistant-action-mount', {
+          props: Object.keys(props ?? {}),
+          hasUseChat: typeof props?.useChat === 'function',
+          hasMessageId: Boolean(props?.messageId),
+        })
+      }, [])
+
       return h(
         'button',
         {
           type: 'button',
-          title: '保存整段回答到媒体库',
+          title: failReason || '保存整段回答到媒体库',
           'aria-label': '保存整段回答到媒体库',
+          'data-chiron': 'save-answer',
           disabled: busy,
-          onClick: async () => {
+          onClick: async (event) => {
+            event?.stopPropagation?.()
+            event?.preventDefault?.()
             setBusy(true)
+            setFailReason('')
+            note('assistant-action-click', { messageId: String(messageId ?? '') })
             try {
-              const text = answerTextFor(useChat, messageId)
-              if (!text || !text.trim()) {
-                toastBus.push('没有读到这段回答的正文')
-                return
+              let text = ''
+              if (typeof useChat !== 'function') {
+                setFailReason('该插槽未提供 useChat，无法读取正文')
+                toastBus.push('无法读取回答正文：插槽未提供 useChat')
+              } else {
+                text = answerTextFor(useChat, messageId)
+                if (!text || !text.trim()) {
+                  setFailReason('没有读到这段回答的正文')
+                  toastBus.push('没有读到这段回答的正文（messageId 可能尚未落定）')
+                } else {
+                  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+                  await saveTextToLibrary(text, `answer-${stamp}.md`)
+                  note('assistant-action-saved', { length: text.length })
+                  toastBus.push(`已回答保存到媒体库（${text.length} 字）`)
+                }
               }
-              const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-              await saveTextToLibrary(text, `answer-${stamp}.md`)
-              toastBus.push(`已回答保存到媒体库（${text.length} 字）`)
             } catch (cause) {
-              toastBus.push(cause.message)
+              const message = cause?.message ?? String(cause)
+              setFailReason(message)
+              note('assistant-action-error', { message })
+              toastBus.push(`保存失败：${message}`)
             } finally {
               setBusy(false)
             }

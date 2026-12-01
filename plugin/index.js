@@ -167,6 +167,30 @@ export function apply(ctx) {
         return json({ ok: true })
       },
     },
+    {
+      path: `${API_BASE}/client-note`,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let body
+        try {
+          body = await readBody(request)
+        } catch {
+          body = undefined
+        }
+        const file = path.join(homeDir(), 'client-notes.json')
+        let notes = []
+        try {
+          const existing = await readJson(file, undefined)
+          if (Array.isArray(existing?.notes)) notes = existing.notes
+        } catch {
+          notes = []
+        }
+        notes.push({ at: new Date().toISOString(), ...(body ?? {}) })
+        await writeJson(file, { version: 1, notes: notes.slice(-50) })
+        return json({ ok: true })
+      },
+    },
   ]
 
   for (const route of controlRoutes) {

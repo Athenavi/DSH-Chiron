@@ -144,7 +144,8 @@ const launcher = registered.find((entry) => entry.slot === 'sidebar.footer.actio
 check(Boolean(overlay && launcher), 'overlay and launcher components found')
 
 const overlayTree = overlay.component({})
-check(overlayTree === null, 'overlay renders nothing while closed')
+check(overlayTree?.type === 'Fragment', 'overlay always mounts its toast host')
+check(!overlayTree?.props?.children?.some?.((child) => child && child.props?.role === 'dialog'), 'closed overlay renders no dialog')
 
 const launcherTree = launcher.component({ wide: true })
 check(Boolean(launcherTree) && launcherTree.props?.title === 'Chiron', 'launcher renders a labelled button')
