@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '3.0.0'
+    const REVISION = '3.1.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -1170,11 +1170,20 @@ window.__ModuleLoader__.load({
       const [newFolder, setNewFolder] = useState('')
       const [busy, setBusy] = useState(false)
       const [progress, setProgress] = useState('')
+      const [vault, setVault] = useState({ locked: false, reason: null, source: null, binding: null })
+      const [passphrase, setPassphrase] = useState('')
+      const [importCode, setImportCode] = useState('')
+      const [exported, setExported] = useState('')
       const fileInput = useRef(null)
       const folderInput = useRef(null)
 
       const reload = useCallback(async () => {
         try {
+          try {
+            setVault(await api('/media/status'))
+          } catch {
+            /* status is advisory; the tree still renders */
+          }
           setTree(await api('/media/tree'))
         } catch (cause) {
           toast(cause.message)
@@ -1337,6 +1346,54 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+        vault.locked
+          ? h(
+              'div',
+              {
+                style: {
+                  ...s.card,
+                  border: `1px solid ${t.warn}`,
+                  background: t.inset,
+                },
+              },
+              h(
+                'div',
+                { style: s.cardHead },
+                h('h3', { style: s.h3 }, '媒体库已锁定'),
+                h('span', { style: s.chip('warn') }, vault.reason === 'wrong-account' ? '账号不匹配' : '未登录'),
+              ),
+              h(
+                'p',
+                { style: s.meta },
+                vault.reason === 'wrong-account'
+                  ? '这个密钥属于另一个 DeepSeek 账号：用原账号登录，或导入恢复码把媒体库迁到当前账号。'
+                  : '媒体内容随 DeepSeek 登录账号解锁。登录后本页会自动恢复；也可以用恢复码离线解锁。',
+              ),
+              h(
+                'div',
+                { style: { ...s.row, marginTop: 8 } },
+                h(Button, { onClick: () => reload() }, '已登录，重新尝试'),
+                h(
+                  Button,
+                  {
+                    onClick: async () => {
+                      try {
+                        const result = await api('/media/recovery/import', {
+                          code: importCode,
+                          passphrase,
+                        })
+                        await reload()
+                        toast(result.rebound ? '恢复码已导入，并重新绑定到当前账号' : '恢复码已导入（当前未登录，仅本次可用）')
+                      } catch (cause) {
+                        toast(cause.message)
+                      }
+                    },
+                  },
+                  '导入恢复码',
+                ),
+              ),
+            )
+          : null,
         h(
           'div',
           { style: s.card },
@@ -1803,6 +1860,122 @@ window.__ModuleLoader__.load({
                   : h('p', { style: s.meta }, '此类型暂不支持内联预览，请下载查看。'),
             )
           : null,
+        h(
+          'div',
+          { style: s.card },
+          h(
+            'div',
+            { style: s.cardHead },
+            h('h3', { style: s.h3 }, '恢复码'),
+            h('span', { style: s.chip(vault.binding ? 'ok' : 'warn') },
+              vault.binding ? `绑定 ${vault.binding.issuerHash}` : '未绑定'),
+            h('span', { style: s.spacer }),
+            h(
+              Button,
+              {
+                disabled: busy || passphrase.length < 8,
+                onClick: async () => {
+                  setBusy(true)
+                  try {
+                    const result = await api('/media/recovery/export', { passphrase })
+                    setExported(result.code)
+                    toast('恢复码已生成，请离线保存')
+                  } catch (cause) {
+                    toast(cause.message)
+                  } finally {
+                    setBusy(false)
+                  }
+                },
+              },
+              '生成恢复码',
+            ),
+          ),
+          h(
+            'p',
+            { style: s.meta },
+            '恢复码 = 用口令加密的主密钥。换机、重装或换账号后，导入它就能重新打开媒体库。口令至少 8 位，丢失无法找回。',
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 } },
+            h(
+              Field,
+              { label: '口令' },
+              h('input', {
+                style: { ...s.input, width: 220 },
+                type: 'password',
+                value: passphrase,
+                onChange: (event) => setPassphrase(event.target.value),
+              }),
+            ),
+            h(
+              Field,
+              { label: '导入恢复码' },
+              h('input', {
+                style: { ...s.input, width: 320, fontFamily: t.mono, fontSize: 11 },
+                placeholder: 'CHRN1…',
+                value: importCode,
+                onChange: (event) => setImportCode(event.target.value),
+              }),
+            ),
+            h(
+              Button,
+              {
+                style: { marginTop: 18 },
+                disabled: busy || !importCode.trim() || passphrase.length < 8,
+                onClick: async () => {
+                  setBusy(true)
+                  try {
+                    const result = await api('/media/recovery/import', { code: importCode, passphrase })
+                    await reload()
+                    toast(result.rebound ? '已导入并重新绑定到当前账号' : '已导入（当前未登录，仅本次可用）')
+                  } catch (cause) {
+                    toast(cause.message)
+                  } finally {
+                    setBusy(false)
+                  }
+                },
+              },
+              '导入',
+            ),
+          ),
+          exported
+            ? h(
+                'div',
+                { style: { marginTop: 10 } },
+                h(
+                  'code',
+                  {
+                    style: {
+                      display: 'block',
+                      fontSize: 11,
+                      fontFamily: t.mono,
+                      wordBreak: 'break-all',
+                      background: t.inset,
+                      padding: 10,
+                      borderRadius: 8,
+                    },
+                  },
+                  exported,
+                ),
+                h(
+                  Button,
+                  {
+                    style: { marginTop: 6 },
+                    onClick: async () => {
+                      try {
+                        await navigator.clipboard.writeText(exported)
+                        toast('恢复码已复制')
+                      } catch (cause) {
+                        toast(cause.message)
+                      }
+                    },
+                  },
+                  '复制',
+                ),
+              )
+            : null,
+        ),
       )
     }
 

@@ -32,6 +32,13 @@ const routes = new Map()
 const commands = new Map()
 const listeners = new Map()
 const records = new Map()
+// MED-06: the media vault needs an account credential to derive its KEK.
+const accountRecord = {
+  kind: 'api-key',
+  payload: { version: 1, token: 'a'.repeat(64), issuer: 'https://api.deepseek.com' },
+}
+records.set('deepseek-account-platform/default', accountRecord)
+records.set('deepseek-account-platform/device', { kind: 'device', payload: { id: 'device-0000-1111-2222' } })
 const tools = new Map()
 const prompts = { variables: new Map(), sections: [] }
 
@@ -322,6 +329,57 @@ check(extractResult.status === 404, 'extract rejects an unknown id')
 const keepId = (await call(UPLOAD, { method: 'POST', body: { name: 'preview-src.txt', mime: 'text/plain', data: Buffer.from('keep me').toString('base64') } })).body.item.id
 extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: { id: keepId } })
 check(extractResult.status === 409, 'extract reports a missing working directory instead of guessing')
+
+/* ------------------------------------------- 4c. account binding + recovery */
+
+const MEDIA_STATUS = '/api/chiron/media/status'
+const RECOVERY_EXPORT = '/api/chiron/media/recovery/export'
+const RECOVERY_IMPORT = '/api/chiron/media/recovery/import'
+
+let mediaStatus = (await call(MEDIA_STATUS)).body
+check(mediaStatus.locked === false, 'vault unlocks while the account credential exists')
+check(typeof mediaStatus.binding?.issuerHash === 'string' && mediaStatus.binding.issuerHash.length === 16, 'binding records an issuer hash')
+check(mediaStatus.binding?.deviceId === 'device-0000-1111-2222', 'binding records the device id')
+
+const keystore = JSON.parse(await fs.readFile(path.join(home, 'dsh-chiron', 'media', 'keystore.json'), 'utf8'))
+check(keystore.version === 2 && keystore.wrapped?.ciphertext, 'keystore is wrapped at version 2')
+check(keystore.master === undefined, 'keystore no longer stores a plaintext master key')
+
+// Signed out: the account record disappears, so the vault must lock.
+records.delete('deepseek-account-platform/default')
+const lockedUpload = await call(UPLOAD, { method: 'POST', body: { name: 'locked.txt', mime: 'text/plain', data: Buffer.from('x').toString('base64') } })
+check(lockedUpload.status === 409, 'upload is refused while signed out')
+check(lockedUpload.body.code === 'MEDIA_LOCKED_OFFLINE', 'refusal carries the MEDIA_LOCKED_OFFLINE code')
+check((await call(MEDIA_STATUS)).body.locked === true, 'status reports the locked vault')
+check((await call(TREE)).status === 200, 'metadata stays readable while locked')
+
+// Recovery export needs an unlocked vault, so sign back in first.
+records.set('deepseek-account-platform/default', accountRecord)
+await call(UPLOAD, { method: 'POST', body: { name: 'unlock-probe.txt', mime: 'text/plain', data: Buffer.from('probe').toString('base64') } })
+check((await call(MEDIA_STATUS)).body.locked === false, 're-signing in unlocks the vault again')
+
+check((await call(RECOVERY_EXPORT, { method: 'POST', body: { passphrase: 'short' } })).status === 400, 'short recovery passphrase is refused')
+const exported = await call(RECOVERY_EXPORT, { method: 'POST', body: { passphrase: 'correct horse battery' } })
+check(/^[A-Z2-7]{40,}$/.test(exported.body.code ?? ''), 'recovery code is base32')
+
+// Wrong passphrase cannot open the code.
+records.delete('deepseek-account-platform/default')
+const wrongPass = await call(RECOVERY_IMPORT, { method: 'POST', body: { code: exported.body.code, passphrase: 'wrong passphrase' } })
+check(wrongPass.status === 401, 'wrong passphrase is rejected')
+
+const restored = await call(RECOVERY_IMPORT, { method: 'POST', body: { code: exported.body.code, passphrase: 'correct horse battery' } })
+check(restored.status === 200 && restored.body.ok === true, 'recovery code restores the master key')
+check(restored.body.rebound === false, 'without an account the restore stays session-only')
+
+// Existing blobs must still decrypt through the recovered key.
+const firstItem = (await call(TREE)).body.items.find((item) => item.name === 'unlock-probe.txt')
+const recoveredDownload = await call(`${DOWNLOAD}?id=${firstItem.id}`)
+check(recoveredDownload.status === 200, 'recovered key decrypts an existing blob')
+
+records.set('deepseek-account-platform/default', accountRecord)
+const rebound = await call(RECOVERY_IMPORT, { method: 'POST', body: { code: exported.body.code, passphrase: 'correct horse battery' } })
+check(rebound.body.rebound === true, 'importing again rebinds the vault to the account')
+check((await call(MEDIA_STATUS)).body.locked === false, 'vault is unlocked after rebinding')
 
 /* --------------------------------------------------------------- 6. cleanup */
 
