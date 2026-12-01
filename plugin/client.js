@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.2.0'
+    const REVISION = '2.3.0'
 
     /* --------------------------------------------------------------- design */
 
@@ -888,11 +888,51 @@ window.__ModuleLoader__.load({
     const isTextMime = (mime) =>
       Boolean(mime) && (mime.startsWith('text/') || /json|xml|javascript|markdown|csv|yaml/i.test(mime))
 
+    const CODE_EXT = new Set([
+      'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'java', 'kt', 'kts', 'c', 'h', 'cpp', 'cc',
+      'hpp', 'cs', 'php', 'rb', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'sql', 'html', 'htm', 'css',
+      'scss', 'sass', 'less', 'vue', 'svelte', 'swift', 'scala', 'lua', 'pl', 'r', 'dart', 'ex', 'exs',
+    ])
+    const TEXT_EXT = new Set([
+      'md', 'markdown', 'txt', 'log', 'csv', 'tsv', 'json', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'conf',
+      'env', 'xml', 'properties', 'gitignore',
+    ])
+    const DOC_EXT = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'odt', 'ods', 'odp', 'epub', 'rtf'])
+
+    /** Coarse kind used by the filter chips; mime first, extension as the fallback. */
+    function kindOf(item) {
+      const mime = String(item?.mime ?? '')
+      if (mime.startsWith('image/')) return 'image'
+      if (mime.startsWith('video/')) return 'video'
+      if (mime.startsWith('audio/')) return 'audio'
+      const ext = String(item?.name ?? '').includes('.')
+        ? String(item.name).split('.').pop().toLowerCase()
+        : ''
+      if (CODE_EXT.has(ext)) return 'code'
+      if (TEXT_EXT.has(ext)) return 'text'
+      if (DOC_EXT.has(ext)) return 'document'
+      if (isTextMime(mime)) return 'text'
+      return 'other'
+    }
+
+    const MEDIA_KINDS = [
+      ['all', '全部', '🗂'],
+      ['image', '图片', '🖼'],
+      ['video', '视频', '🎬'],
+      ['audio', '音频', '🎵'],
+      ['text', '文本', '📝'],
+      ['code', '代码', '⌨️'],
+      ['document', '文档', '📄'],
+      ['other', '其它', '📦'],
+    ]
+
     function MediaView({ toast }) {
       const [tree, setTree] = useState({ folders: [], items: [], usage: { items: 0, bytes: 0, blobs: 0 } })
       const [loading, setLoading] = useState(true)
       const [folderId, setFolderId] = useState('root')
       const [selection, setSelection] = useState([])
+      const [kindFilter, setKindFilter] = useState('all')
+      const [scopeAll, setScopeAll] = useState(false)
       // Electron does not implement window.prompt, so rename edits inline.
       const [renaming, setRenaming] = useState(null)
       const [preview, setPreview] = useState(null)
@@ -1054,7 +1094,13 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const items = tree.items.filter((item) => item.folderId === folderId)
+      const scoped = scopeAll ? tree.items : tree.items.filter((item) => item.folderId === folderId)
+      const counts = { all: scoped.length }
+      for (const item of scoped) {
+        const kind = kindOf(item)
+        counts[kind] = (counts[kind] ?? 0) + 1
+      }
+      const items = kindFilter === 'all' ? scoped : scoped.filter((item) => kindOf(item) === kindFilter)
       const toggleSelect = (id) =>
         setSelection((current) => (current.includes(id) ? current.filter((value) => value !== id) : [...current, id]))
 
@@ -1194,10 +1240,66 @@ window.__ModuleLoader__.load({
                 )
               : null,
           ),
+          h(
+            'div',
+            { style: { ...s.row, gap: 6, marginBottom: 10 } },
+            MEDIA_KINDS.map(([kind, label, glyph]) => {
+              const count = kind === 'all' ? counts.all : (counts[kind] ?? 0)
+              const active = kindFilter === kind
+              return h(
+                'button',
+                {
+                  key: kind,
+                  type: 'button',
+                  onClick: () => setKindFilter(kind),
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    height: 26,
+                    padding: '0 10px',
+                    fontSize: 12,
+                    borderRadius: 999,
+                    cursor: 'pointer',
+                    border: `1px solid ${active ? t.brand : t.border}`,
+                    background: active ? t.brand : 'transparent',
+                    color: active ? '#fff' : count === 0 ? t.muted : t.text,
+                    opacity: count === 0 && !active ? 0.55 : 1,
+                  },
+                },
+                h('span', { 'aria-hidden': 'true' }, glyph),
+                h('span', null, label),
+                h('span', { style: { opacity: 0.7 } }, String(count)),
+              )
+            }),
+            h('span', { style: s.spacer }),
+            h(
+              'label',
+              { style: { ...s.meta, display: 'flex', alignItems: 'center', gap: 4, margin: 0 } },
+              h('input', {
+                type: 'checkbox',
+                checked: scopeAll,
+                onChange: (event) => {
+                  setScopeAll(event.target.checked)
+                  setSelection([])
+                },
+              }),
+              '全库',
+            ),
+          ),
           loading
             ? h('p', { style: s.meta }, '读取中…')
             : items.length === 0
-              ? h(Empty, { text: '这个位置还没有文件', hint: '上传文件，或上传整个文件夹（会按目录结构创建）' })
+              ? h(Empty, {
+                  text:
+                    kindFilter === 'all'
+                      ? '这个位置还没有文件'
+                      : `没有「${MEDIA_KINDS.find(([kind]) => kind === kindFilter)?.[1] ?? kindFilter}」类型的文件`,
+                  hint:
+                    kindFilter === 'all'
+                      ? '上传文件，或上传整个文件夹（会按目录结构创建）'
+                      : '切换筛选，或勾选「全库」看看其它文件夹',
+                })
               : h(
                   'div',
                   { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 10 } },
@@ -1353,6 +1455,22 @@ window.__ModuleLoader__.load({
                             item.name,
                           ),
                       h('div', { style: { fontSize: 11, color: t.muted } }, bytesLabel(item.size)),
+                      scopeAll
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                fontSize: 10,
+                                color: t.muted,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              },
+                              title: pathOf(item.folderId),
+                            },
+                            pathOf(item.folderId),
+                          )
+                        : null,
                       h(
                         'div',
                         { style: { display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' } },
