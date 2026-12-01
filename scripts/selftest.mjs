@@ -216,11 +216,22 @@ result = await call('/api/chiron/media/delete', { method: 'POST', body: { id: it
 check(result.body.blobRemoved === true, 'deleting the last reference removes the blob')
 check((await call(DOWNLOAD + `?id=${itemId}`)).status === 404, 'download of a deleted item is rejected')
 
+/* ------------------------------------------------------------- 4a. rename */
+
+const renameTarget = (await call(UPLOAD, { method: 'POST', body: { name: 'rename-me.txt', mime: 'text/plain', data: Buffer.from('r').toString('base64') } })).body.item
+result = await call('/api/chiron/media/rename', { method: 'POST', body: { id: renameTarget.id, name: 'renamed.txt' } })
+check(result.status === 200 && result.body.item.name === 'renamed.txt', 'media item can be renamed')
+const otherItem = (await call(UPLOAD, { method: 'POST', body: { name: 'other.txt', mime: 'text/plain', data: Buffer.from('o').toString('base64') } })).body.item
+result = await call('/api/chiron/media/rename', { method: 'POST', body: { id: otherItem.id, name: 'renamed.txt' } })
+check(result.status === 409, 'rename refuses a name already used in the folder')
+result = await call('/api/chiron/media/rename', { method: 'POST', body: { id: 'missing', name: 'x.txt' } })
+check(result.status === 404, 'rename refuses an unknown id')
+
 /* ------------------------------------------------------- 4b. native preview bridge */
 
 let extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: {} })
 check(extractResult.status === 404, 'extract rejects an unknown id')
-const keepId = (await call(UPLOAD, { method: 'POST', body: { name: 'keep.txt', mime: 'text/plain', data: Buffer.from('keep me').toString('base64') } })).body.item.id
+const keepId = (await call(UPLOAD, { method: 'POST', body: { name: 'preview-src.txt', mime: 'text/plain', data: Buffer.from('keep me').toString('base64') } })).body.item.id
 extractResult = await call('/api/chiron/media/extract', { method: 'POST', body: { id: keepId } })
 check(extractResult.status === 409, 'extract reports a missing working directory instead of guessing')
 

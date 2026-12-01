@@ -258,6 +258,23 @@ async function extract(ctx, body) {
   })
 }
 
+async function renameItem(body) {
+  const id = String(body?.id ?? '')
+  const name = safeSegment(body?.name, 'file name')
+  if (name.error) return fail(name.error)
+  const meta = await readMeta()
+  const item = meta.items.find((entry) => entry.id === id)
+  if (!item) return fail('unknown media item', 404)
+  const clash = meta.items.some(
+    (entry) => entry.id !== id && entry.folderId === item.folderId && entry.name === name.value,
+  )
+  if (clash) return fail('a file with that name already exists here', 409)
+  item.name = name.value
+  item.updatedAt = new Date().toISOString()
+  await writeMeta(meta)
+  return json({ item: { ...item, dedupId: undefined } })
+}
+
 async function deleteItem(body) {
   const id = String(body?.id ?? '')
   const meta = await readMeta()
@@ -319,6 +336,12 @@ export function createMediaFeature(ctx) {
         methods: ['POST'],
         requestBody: 'buffered',
         fetch: async (request) => extract(ctx, await readBody(request)),
+      },
+      {
+        path: `${API_BASE}/media/rename`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => renameItem(await readBody(request)),
       },
     ],
     commands: [

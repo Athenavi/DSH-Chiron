@@ -210,8 +210,7 @@ window.__ModuleLoader__.load({
       return body
     }
 
-    const bytesLabel = (size) => {
-      if (!Number.isFinite(size)) return '—'
+    const bytesLabel = (size) => {      if (!Number.isFinite(size)) return '—'
       if (size < 1024) return `${size} B`
       if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
       return `${(size / 1024 / 1024).toFixed(2)} MB`
@@ -435,6 +434,7 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------- open state */
 
     let open = false
+    let pendingSection = null
     const openListeners = new Set()
     const setOpen = (next) => {
       open = next
@@ -445,6 +445,11 @@ window.__ModuleLoader__.load({
           /* ignore */
         }
       }
+    }
+    /** Opens the panel on a specific section (e.g. the composer dock's media button). */
+    const openSection = (section) => {
+      pendingSection = section
+      setOpen(true)
     }
     const useOpen = () => {
       const [, force] = useState(0)
@@ -764,6 +769,9 @@ window.__ModuleLoader__.load({
 
     /* ----------------------------------------------------------------- media */
 
+    const isTextMime = (mime) =>
+      Boolean(mime) && (mime.startsWith('text/') || /json|xml|javascript|markdown|csv|yaml/i.test(mime))
+
     function MediaView({ toast }) {
       const [tree, setTree] = useState({ folders: [], items: [], usage: { items: 0, bytes: 0, blobs: 0 } })
       const [loading, setLoading] = useState(true)
@@ -791,27 +799,33 @@ window.__ModuleLoader__.load({
         reload()
       }, [reload])
 
-      // Thumbnails for the current folder: decrypt once per view, keep in memory.
+      // Thumbnails for the current folder: images render, text files show a snippet.
       useEffect(() => {
         let cancelled = false
-        const targets = tree.items
-          .filter((item) => item.folderId === folderId && (item.mime || '').startsWith('image/'))
-          .filter((item) => (item.size ?? 0) <= 4 * 1024 * 1024)
+        const inFolder = tree.items.filter((item) => item.folderId === folderId)
+        const imageTargets = inFolder
+          .filter((item) => (item.mime || '').startsWith('image/') && (item.size ?? 0) <= 4 * 1024 * 1024)
           .slice(0, 60)
-        if (targets.length === 0) {
+        const textTargets = inFolder
+          .filter((item) => isTextMime(item.mime) && (item.size ?? 0) <= 256 * 1024)
+          .slice(0, 40)
+        if (imageTargets.length === 0 && textTargets.length === 0) {
           setThumbs({})
           return undefined
         }
-        Promise.all(
-          targets.map(async (item) => {
-            try {
-              const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
-              return [item.id, `data:${item.mime};base64,${body.data}`]
-            } catch {
-              return [item.id, '']
+        const load = async (item) => {
+          try {
+            const body = await api(`/media/download?id=${encodeURIComponent(item.id)}`)
+            if ((item.mime || '').startsWith('image/')) {
+              return [item.id, { kind: 'image', value: `data:${item.mime};base64,${body.data}` }]
             }
-          }),
-        ).then((pairs) => {
+            const text = new TextDecoder().decode(Uint8Array.from(atob(body.data), (c) => c.charCodeAt(0)))
+            return [item.id, { kind: 'text', value: text.slice(0, 240) }]
+          } catch {
+            return [item.id, null]
+          }
+        }
+        Promise.all([...imageTargets, ...textTargets].map(load)).then((pairs) => {
           if (cancelled) return
           setThumbs(Object.fromEntries(pairs.filter(([, value]) => value)))
         })
@@ -1087,9 +1101,9 @@ window.__ModuleLoader__.load({
                           gap: 6,
                         },
                       },
-                      thumbs[item.id]
+                      thumbs[item.id]?.kind === 'image'
                         ? h('img', {
-                            src: thumbs[item.id],
+                            src: thumbs[item.id].value,
                             alt: item.name,
                             style: {
                               width: '100%',
@@ -1100,26 +1114,47 @@ window.__ModuleLoader__.load({
                               background: t.inset,
                             },
                           })
-                        : h(
-                            'div',
-                            {
-                              style: {
-                                height: 84,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                fontSize: 22,
-                                opacity: 0.55,
-                                borderRadius: 6,
-                                background: t.inset,
+                        : thumbs[item.id]?.kind === 'text'
+                          ? h(
+                              'pre',
+                              {
+                                style: {
+                                  margin: 0,
+                                  height: 84,
+                                  overflow: 'hidden',
+                                  borderRadius: 6,
+                                  background: t.inset,
+                                  padding: 6,
+                                  fontFamily: t.mono,
+                                  fontSize: 10,
+                                  lineHeight: 1.35,
+                                  whiteSpace: 'pre-wrap',
+                                  wordBreak: 'break-word',
+                                  color: t.muted,
+                                },
                               },
-                            },
-                            (item.mime || '').startsWith('image/')
-                              ? '🖼'
-                              : item.mime === 'text/markdown'
-                                ? '📝'
-                                : '📄',
-                          ),
+                              thumbs[item.id].value,
+                            )
+                          : h(
+                              'div',
+                              {
+                                style: {
+                                  height: 84,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  fontSize: 22,
+                                  opacity: 0.55,
+                                  borderRadius: 6,
+                                  background: t.inset,
+                                },
+                              },
+                              (item.mime || '').startsWith('image/')
+                                ? '🖼'
+                                : isTextMime(item.mime)
+                                  ? '📝'
+                                  : '📄',
+                            ),
                       h(
                         'div',
                         {
@@ -1169,6 +1204,25 @@ window.__ModuleLoader__.load({
                             },
                           },
                           '加入会话',
+                        ),
+                        h(
+                          Button,
+                          {
+                            style: { height: 24, padding: '0 8px', fontSize: 11 },
+                            onClick: async (event) => {
+                              event.stopPropagation()
+                              const next = window.prompt('重命名为：', item.name)
+                              if (!next || next === item.name) return
+                              try {
+                                await api('/media/rename', { id: item.id, name: next })
+                                await reload()
+                                toast('已重命名')
+                              } catch (cause) {
+                                toast(cause.message)
+                              }
+                            },
+                          },
+                          '重命名',
                         ),
                         h(
                           Button,
@@ -1505,8 +1559,15 @@ window.__ModuleLoader__.load({
 
     function ChironPanel({ onClose }) {
       const [status, setStatus] = useState(null)
-      const [active, setActive] = useState('credentials')
+      const [active, setActive] = useState(pendingSection ?? 'credentials')
       const [busy, setBusy] = useState('')
+
+      useEffect(() => {
+        if (pendingSection) {
+          setActive(pendingSection)
+          pendingSection = null
+        }
+      }, [])
 
       const reload = useCallback(async () => {
         try {
@@ -1645,7 +1706,7 @@ window.__ModuleLoader__.load({
         h('span', { style: { ...s.meta, fontSize: 11 } }, 'Chiron'),
         h(
           Button,
-          { style: { height: 24, padding: '0 10px', fontSize: 11 }, onClick: () => setOpen(true) },
+          { style: { height: 24, padding: '0 10px', fontSize: 11 }, onClick: () => openSection('media') },
           '媒体库',
         ),
         h(
@@ -1807,7 +1868,15 @@ window.__ModuleLoader__.load({
       const messageId = props?.messageId
       const useChat = props?.useChat
       const [failReason, setFailReason] = useState('')
-      const snapshotRef = useRef(null)
+
+      // Hooks run during render only. Reading the snapshot in the click handler
+      // returned an empty store (measured: top keys [] and 0 nodes), so the hook
+      // is called here and the value is kept in a ref for the handler.
+      const selectSnapshot = useCallback((snapshot) => snapshot, [])
+      const chatHook = typeof useChat === 'function' ? useChat : () => undefined
+      const snapshot = chatHook(selectSnapshot)
+      const snapshotRef = useRef(snapshot)
+      snapshotRef.current = snapshot
 
       useEffect(() => {
         try {
@@ -1837,17 +1906,19 @@ window.__ModuleLoader__.load({
             setFailReason('')
             note('assistant-action-click', { messageId: String(messageId ?? '') })
             try {
+              const current = snapshotRef.current
               let text = ''
               if (typeof useChat !== 'function') {
                 setFailReason('该插槽未提供 useChat，无法读取正文')
                 toastBus.push('无法读取回答正文：插槽未提供 useChat')
+              } else if (!current) {
+                setFailReason('会话快照尚未就绪')
+                toastBus.push('会话快照尚未就绪，请稍后重试')
               } else {
-                text = answerTextFor(useChat, messageId, (snapshot) => {
-                  snapshotRef.current = snapshot
-                })
+                text = deepFindAnswer(current, messageId)
                 if (!text || !text.trim()) {
                   setFailReason('没有读到这段回答的正文')
-                  note('assistant-action-shape', snapshotShape(snapshotRef.current))
+                  note('assistant-action-shape', snapshotShape(current))
                   toastBus.push('没有读到这段回答的正文（已记录节点结构，供定位）')
                 } else {
                   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
