@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/api/chiron'
-    const REVISION = '2.1.0'
+    const REVISION = '2.1.3'
 
     /* --------------------------------------------------------------- design */
 
@@ -777,6 +777,8 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(true)
       const [folderId, setFolderId] = useState('root')
       const [selection, setSelection] = useState([])
+      // Electron does not implement window.prompt, so rename edits inline.
+      const [renaming, setRenaming] = useState(null)
       const [preview, setPreview] = useState(null)
       const [thumbs, setThumbs] = useState({})
       const [newFolder, setNewFolder] = useState('')
@@ -1155,20 +1157,85 @@ window.__ModuleLoader__.load({
                                   ? '📝'
                                   : '📄',
                             ),
-                      h(
-                        'div',
-                        {
-                          style: {
-                            fontSize: 12,
-                            fontWeight: 500,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          },
-                          title: item.name,
-                        },
-                        item.name,
-                      ),
+                      renaming && renaming.id === item.id
+                        ? h(
+                            'div',
+                            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                            h('input', {
+                              style: { ...s.input, height: 26, fontSize: 12, width: '100%' },
+                              value: renaming.value,
+                              autoFocus: true,
+                              onClick: (event) => event.stopPropagation(),
+                              onChange: (event) => setRenaming({ id: item.id, value: event.target.value }),
+                              onKeyDown: async (event) => {
+                                if (event.key === 'Escape') setRenaming(null)
+                                if (event.key !== 'Enter') return
+                                const next = event.currentTarget.value
+                                if (!next || next === item.name) return setRenaming(null)
+                                try {
+                                  await api('/media/rename', { id: item.id, name: next })
+                                  setRenaming(null)
+                                  await reload()
+                                  toast('已重命名')
+                                } catch (cause) {
+                                  toast(cause.message)
+                                }
+                              },
+                            }),
+                            h(
+                              'div',
+                              { style: { display: 'flex', gap: 4 } },
+                              h(
+                                Button,
+                                {
+                                  kind: 'primary',
+                                  style: { height: 24, padding: '0 8px', fontSize: 11 },
+                                  onClick: async (event) => {
+                                    event.stopPropagation()
+                                    const next = renaming.value
+                                    if (!next || next === item.name) {
+                                      setRenaming(null)
+                                      return
+                                    }
+                                    try {
+                                      await api('/media/rename', { id: item.id, name: next })
+                                      setRenaming(null)
+                                      await reload()
+                                      toast('已重命名')
+                                    } catch (cause) {
+                                      toast(cause.message)
+                                    }
+                                  },
+                                },
+                                '保存',
+                              ),
+                              h(
+                                Button,
+                                {
+                                  style: { height: 24, padding: '0 8px', fontSize: 11 },
+                                  onClick: (event) => {
+                                    event.stopPropagation()
+                                    setRenaming(null)
+                                  },
+                                },
+                                '取消',
+                              ),
+                            ),
+                          )
+                        : h(
+                            'div',
+                            {
+                              style: {
+                                fontSize: 12,
+                                fontWeight: 500,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              },
+                              title: item.name,
+                            },
+                            item.name,
+                          ),
                       h('div', { style: { fontSize: 11, color: t.muted } }, bytesLabel(item.size)),
                       h(
                         'div',
@@ -1209,17 +1276,9 @@ window.__ModuleLoader__.load({
                           Button,
                           {
                             style: { height: 24, padding: '0 8px', fontSize: 11 },
-                            onClick: async (event) => {
+                            onClick: (event) => {
                               event.stopPropagation()
-                              const next = window.prompt('重命名为：', item.name)
-                              if (!next || next === item.name) return
-                              try {
-                                await api('/media/rename', { id: item.id, name: next })
-                                await reload()
-                                toast('已重命名')
-                              } catch (cause) {
-                                toast(cause.message)
-                              }
+                              setRenaming({ id: item.id, value: item.name })
                             },
                           },
                           '重命名',
